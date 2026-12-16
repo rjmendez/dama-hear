@@ -499,6 +499,16 @@ the 32-bit sample counter wraps (every 74.6 h at 16 kHz), so `(sequence, sample)
 chronological across boots and within a long one. A `dets.csv` row can therefore name a clip that has since been evicted; the drain
 books that as `evicted_before_fetch`.
 
+**No clip stays on the card past 24 h.** `clip_expiry_tick()` (decision in `clip_expiry.h`) deletes
+`/clips/*.wav` whose detection time is 24 h or more behind the node's own UTC. A clip's time is the
+`utc_us` of the `dets.csv` / `dets-prev.csv` row that names it (columns found by name in each file's
+header); clips of the running boot (its random tag in the name) need no row while uptime is under
+24 h. Nothing is deleted until the node's clock is GPS-anchored (`holdover` or `locked`); after that a
+clip with no dated row counts as expired. Bounded per loop pass: 2 KiB of CSV read or at most 2
+deletions; one sweep every 10 min. Nothing outside `/clips`, and nothing there that is not `.wav`, is
+touched. `/status` `clips.expired`, `clips.expired_unknown` (deleted with no known time) and
+`clips.expiry` (`wait_time`, `reading`, `deciding`, `idle`).
+
 ### Exhaustion is visible, and a full card does not read as a quiet period
 
 `clip_written` advances **only** after the full 480 044 B has landed. Every refusal has its own
