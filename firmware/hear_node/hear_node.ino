@@ -2870,14 +2870,20 @@ static bool push_now_utc(int64_t *utc_us) {
 // Waits until the server's answer has started (a byte is buffered), the peer has closed, or
 // wait_ms has passed. Feeds the loop watchdog every pass: a slow receiver is not a hang, and the
 // wait is bounded here. true: a byte is there to read.
+// ⚠️AND KEEPS THE MICROPHONE DRAINED. This runs inside loop(), up to 8 s, and the I2S DMA holds
+// I2S_DMA_US (30 ms): without stream_pump() every second of waiting is a second of dropped audio.
+// The audio and sketch pumps touch neither the network nor the card, so they are safe here, as
+// they are in the HTTP handlers that already use them.
 static bool push_wait_response(Client &c, uint32_t wait_ms) {
   uint32_t t0 = millis();
+  uint64_t due = stream_start();
   for (;;) {
     boot_wdt_service();
+    if (i2s_up) stream_pump(&due);
     if (c.available() > 0) return true;
     if (!c.connected()) return false;
     if ((uint32_t)(millis() - t0) >= wait_ms) return false;
-    delay(5);
+    delay(1);
   }
 }
 

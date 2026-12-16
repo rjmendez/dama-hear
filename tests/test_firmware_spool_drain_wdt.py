@@ -108,6 +108,16 @@ static void sim_charge_us(uint64_t us) {
 static uint32_t millis(void) { return (uint32_t)(sim_us / 1000ULL); }
 static void delay(uint32_t ms) { sim_charge_us((uint64_t)ms * 1000ULL); }
 static void boot_wdt_service(void) { sim_last_feed_us = sim_us; }
+// The audio pump as push_wait_response() sees it: each call drains the I2S DMA. The longest
+// stretch without one is what the DMA has to hold.
+static bool i2s_up = true;
+static uint64_t sim_last_pump_us, sim_max_pump_gap_us;
+static uint64_t stream_start(void) { return sim_us; }
+static void stream_pump(uint64_t *due) {
+  uint64_t gap = sim_us - sim_last_pump_us;
+  if (gap > sim_max_pump_gap_us) sim_max_pump_gap_us = gap;
+  sim_last_pump_us = sim_us; *due = sim_us;
+}
 #define random sim_random
 #define logf sim_logf
 static long sim_random(long n) { return n / 2; }
@@ -341,6 +351,8 @@ int sim_append(int n) { HearPushEvent ev; int ok = 0; for (int i = 0; i < n; ++i
 uint32_t sim_next_seq(void) { return spool_next_seq; }
 int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
 uint32_t sim_post_took_ms(void) { return millis(); }
+uint32_t sim_post_max_pump_gap_us(void) { return (uint32_t)sim_max_pump_gap_us; }
+void sim_set_i2s_up(int up) { i2s_up = up != 0; }
 uint32_t sim_post_max_gap_ms(void) { return (uint32_t)(sim_max_gap_us / 1000ULL); }
 int sim_post_panicked(void) { return sim_panic; }
 int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
@@ -348,7 +360,12 @@ int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_
   sim_rsp = rsp; sim_rsp_len = len; sim_rsp_pos = 0; sim_rsp_split = split_at;
   sim_rsp_second_ms = second_ms; sim_rsp_close_ms = close_ms; sim_request.clear();
   sim_us = sim_last_feed_us = 0; sim_panic = 0; sim_max_gap_us = 0;
-  return real_spool_post_batch("{}", 2, "k", code, receipt_len) ? 1 : 0;
+  sim_last_pump_us = 0; sim_max_pump_gap_us = 0;
+  int ok = real_spool_post_batch("{}", 2, "k", code, receipt_len) ? 1 : 0;
+  // ...and the stretch from the last pump to the return counts too (no pump at all: all of it).
+  if (i2s_up && sim_us - sim_last_pump_us > sim_max_pump_gap_us)
+    sim_max_pump_gap_us = sim_us - sim_last_pump_us;
+  return ok;
 }
 uint32_t sim_watermark_acked(void) {
   hear_spool_watermark_t wm;
@@ -405,7 +422,7 @@ def sim(tmp_path_factory):
     lib.sim_post.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                              ctypes.c_uint32, ctypes.POINTER(ctypes.c_int),
                              ctypes.POINTER(ctypes.c_size_t)]
-    for name in ("sim_post_took_ms", "sim_post_max_gap_ms", "sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
+    for name in ("sim_post_max_pump_gap_us", "sim_post_took_ms", "sim_post_max_gap_ms", "sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
                  "sim_segments", "sim_watermark_acked", "sim_posted_first"):
         getattr(lib, name).restype = ctypes.c_uint32
     lib.sim_receipt.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_long, ctypes.c_uint32,
@@ -709,6 +726,31 @@ def test_an_answer_just_inside_the_wait_is_acked(sim):
 def test_twin_no_answer_within_the_wait_gives_up_without_a_watchdog_reset(sim):
     assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS + 1000, 60_000) == (0, -6, 0)
     assert (sim.sim_post_panicked(), sim.sim_post_took_ms()) == (0, RESPONSE_WAIT_MS)
+
+
+# The I2S DMA holds 6 x 240 samples: 30 ms at the XIAO's 48 kHz acquisition rate, 10 ms at the
+# fastest board's. The wait must reach the pump far more often than either: every 1 ms pass.
+def test_audio_is_pumped_all_through_an_eight_second_wait(sim):
+    # Was: delay(5) and nothing else for up to 8 s inside loop() -- 8 s of dropped samples.
+    sim.sim_set_i2s_up(1)
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS + 1000, 60_000) == (0, -6, 0)
+    assert sim.sim_post_took_ms() == RESPONSE_WAIT_MS
+    assert sim.sim_post_max_pump_gap_us() <= 2000
+
+
+def test_audio_is_pumped_until_a_late_answer_arrives(sim):
+    sim.sim_set_i2s_up(1)
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_max_pump_gap_us() <= 2000
+
+
+def test_twin_before_i2s_is_up_the_wait_does_not_touch_the_pump(sim):
+    sim.sim_set_i2s_up(0)
+    try:
+        assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+        assert sim.sim_post_max_pump_gap_us() == 0
+    finally:
+        sim.sim_set_i2s_up(1)
 
 
 def test_a_peer_that_closes_without_answering_is_not_waited_for(sim):
