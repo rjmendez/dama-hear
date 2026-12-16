@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1301,3 +1302,205 @@ def test_rc_caps_cloudflared_itself_not_only_its_supervisor(tmp_path):
     rc, calls = _run_tunnel_rc(tmp_path)
     child = calls.split(" -o %s " % (tmp_path / "log" / "tunnel.log"), 1)[1]
     assert (rc, child.startswith("limits -v 2048m /bin/sh -c ")) == (0, True)
+
+
+# --------------------------------------------------------------- bounded ledger retention
+#
+# box2 runs --cache none, so nothing in rx.sqlite3 is ever cache-acknowledged and the old
+# acknowledged-only prune reclaimed nothing. These drive the store's own prune with a fixed
+# clock; a row under the floor is never deleted, by age or by the row cap.
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _ago(**kw) -> str:
+    return HR._iso(NOW - timedelta(**kw))
+
+
+def _ledger(tmp_path):
+    return HR.SqliteDurableRecordStore(str(tmp_path / "rx.sqlite3"))
+
+
+def _event(store, event_id: str, received_at: str, *, promoted: bool = True) -> None:
+    store.batch_persist_event(event_id, SITE, NODE, "node-http", "detection", None, received_at,
+                              True, None, "{}", "b-" + event_id, 0, "node:" + NODE, "device",
+                              "k", idempotency_key="nyquist.key." + event_id)
+    if promoted:
+        store.batch_store_promotion(event_id=event_id, state="skipped", reason="test")
+
+
+def _ids(store, sql: str) -> list:
+    con = sqlite3.connect(store.path)
+    try:
+        return [r[0] for r in con.execute(sql)]
+    finally:
+        con.close()
+
+
+def _durable(store, uid: str, created_at: str) -> None:
+    con = sqlite3.connect(store.path)
+    try:
+        con.execute("INSERT INTO durable_records (record_uid, telemetry_path, device_id, "
+                    "idempotency_key, payload_json, received_at, receiver_schema_version, "
+                    "created_at, durable_schema_version) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (uid, "hear/heartbeat", NODE, None, "{}", created_at, 1, created_at, 1))
+        con.execute("INSERT INTO cache_attempts (record_uid, cache_target, outcome, created_at) "
+                    "VALUES (?, 'none', 'failed', ?)", (uid, created_at))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_rows_past_the_max_age_go_with_their_children_and_younger_rows_stay(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                              include_unacknowledged=True)
+    _event(store, "old", _ago(days=15))
+    _event(store, "young", _ago(days=13))
+    _durable(store, "d-old", _ago(days=15))
+    _durable(store, "d-young", _ago(days=1))
+    got = store.prune_retention(now=NOW)
+    assert got == {"batch_events": 1, "batch_receipts": 0, "batch_refusals": 0,
+                   "durable_records": 1}
+    assert _ids(store, "SELECT event_id FROM batch_events") == ["young"]
+    assert _ids(store, "SELECT event_id FROM batch_outbox") == ["young"]
+    assert _ids(store, "SELECT event_id FROM batch_promotions") == ["young"]
+    assert _ids(store, "SELECT record_uid FROM durable_records") == ["d-young"]
+    assert _ids(store, "SELECT record_uid FROM cache_attempts") == ["d-young"]
+
+
+def test_unacknowledged_durable_records_stay_when_the_cache_is_on(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                              include_unacknowledged=False)
+    _durable(store, "d-old", _ago(days=15))
+    got = store.prune_retention(now=NOW)
+    assert "durable_records" not in got
+    assert _ids(store, "SELECT record_uid FROM durable_records") == ["d-old"]
+
+
+def test_the_row_cap_deletes_the_oldest_rows_past_the_floor(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=0, max_rows=2, floor_s=72 * 3600,
+                              include_unacknowledged=True)
+    for n, days in enumerate((9, 8, 7, 1)):
+        _event(store, "e%d" % n, _ago(days=days))
+    got = store.prune_retention(now=NOW)
+    assert got["batch_events"] == 2
+    assert "held_batch_events" not in got
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == ["e2", "e3"]
+
+
+def test_the_row_cap_never_deletes_a_row_under_the_floor(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=0, max_rows=1, floor_s=72 * 3600,
+                              include_unacknowledged=True)
+    for n, hours in enumerate((71, 48, 1)):
+        _event(store, "e%d" % n, _ago(hours=hours))
+    got = store.prune_retention(now=NOW)
+    assert (got["batch_events"], got["held_batch_events"]) == (0, 2)
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [3]
+    health = store.retention_health()
+    assert health["last_prune"]["held_batch_events"] == 2
+    assert health["tables"]["batch_events"] == {"rows": 3, "oldest": _ago(hours=71)}
+
+
+def test_receipts_and_refusals_are_bounded_too(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                              include_unacknowledged=True)
+    for name, when in (("old", _ago(days=20)), ("young", _ago(days=2))):
+        store.batch_store_receipt(idempotency_scope="scope-" + name, request_fingerprint="f",
+                                  response_status=200, response_body="{}", site_id=SITE,
+                                  principal_id="p", batch_id="b", request_id="r",
+                                  idempotency_key="key-" + name)
+        store.batch_record_frame_refusal(
+            raw=name.encode(), reasons=["batch_empty"], source="batch-http", adapter="a",
+            received_at=when, batch_id=None, raw_ref=None, site_id=SITE, device_id=NODE,
+            principal_id="p", credential_scope="device", key_id=None, request_id="r-" + name)
+    con = sqlite3.connect(store.path)
+    con.execute("UPDATE batch_receipts SET created_at = ? WHERE idempotency_scope = ?",
+                (_ago(days=20), "scope-old"))
+    con.execute("UPDATE batch_receipts SET created_at = ? WHERE idempotency_scope = ?",
+                (_ago(days=2), "scope-young"))
+    con.commit()
+    con.close()
+    got = store.prune_retention(now=NOW)
+    assert (got["batch_receipts"], got["batch_refusals"]) == (1, 1)
+    assert _ids(store, "SELECT idempotency_key FROM batch_receipts") == ["key-young"]
+    assert _ids(store, "SELECT request_id FROM batch_refusals") == ["r-young"]
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"max_age_s": 3600 * 24, "max_rows": 0, "floor_s": 3600 * 72},
+     "retention max age 86400 s is under the floor 259200 s"),
+    ({"max_age_s": 86400, "max_rows": 0, "floor_s": 60}, "retention floor must be at least 3600 s"),
+    ({"max_age_s": 0, "max_rows": 0, "floor_s": 3600}, "retention needs a max age or a max row"),
+])
+def test_a_policy_that_could_cut_under_the_floor_or_bounds_nothing_is_refused(tmp_path, kw, why):
+    with pytest.raises(ValueError, match=why):
+        _ledger(tmp_path).configure_retention(include_unacknowledged=True, **kw)
+
+
+def test_a_sound_policy_is_taken(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=1209600, max_rows=500000, floor_s=259200,
+                              include_unacknowledged=True)
+    assert store.retention == {"max_age_s": 1209600.0, "max_rows": 500000,
+                               "floor_s": 259200.0, "include_unacknowledged": True}
+
+
+def test_rc_bounds_the_ledger_with_a_72h_floor():
+    args = HR.parse_args(_rc_receiver_args())
+    assert (args.retention_max_age_s, args.retention_max_rows, args.retention_floor_s) == (
+        1209600.0, 500000, 259200.0)
+    assert (args.durable_prune_interval_s, args.durable_retention_days) == (3600.0, 14)
+
+
+def test_the_raw_idempotency_key_is_stored_with_events_and_receipt(tmp_path, spoolfw):
+    body = ctypes.create_string_buffer(8192)
+    key = ctypes.create_string_buffer(128)
+    n = spoolfw.w_batch(41, 3, body, len(body), key)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    with box2_server(adapter) as addr:
+        assert _post_batch(addr, body.raw[:n], key.value.decode(), spoolfw)[0] == 200
+    store = adapter.durable_store
+    assert _ids(store, "SELECT DISTINCT idempotency_key FROM batch_events") == [key.value.decode()]
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [3]
+    assert _ids(store, "SELECT idempotency_key FROM batch_receipts") == [key.value.decode()]
+
+
+def test_an_older_ledger_gains_the_key_column_and_keeps_its_rows(tmp_path):
+    path = tmp_path / "rx.sqlite3"
+    con = sqlite3.connect(str(path))
+    con.execute("CREATE TABLE batch_events (event_id TEXT PRIMARY KEY, site_id TEXT NOT NULL, "
+                "device_id TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, "
+                "observed_at TEXT, received_at TEXT NOT NULL, dispatchable INTEGER NOT NULL, "
+                "raw_ref TEXT, envelope_json TEXT NOT NULL, batch_id TEXT NOT NULL, "
+                "item_index INTEGER NOT NULL, principal_id TEXT NOT NULL, "
+                "credential_scope TEXT NOT NULL, key_id TEXT)")
+    con.execute("INSERT INTO batch_events VALUES ('ev-old', 's', 'n', 'src', 'k', NULL, 't', 1, "
+                "NULL, '{}', 'b', 0, 'p', 'site', NULL)")
+    con.commit()
+    con.close()
+    store = HR.SqliteDurableRecordStore(str(path))
+    assert _ids(store, "SELECT event_id || ':' || IFNULL(idempotency_key, 'NULL') "
+                       "FROM batch_events") == ["ev-old:NULL"]
+    _event(store, "ev-new", _ago(hours=1), promoted=False)
+    assert _ids(store, "SELECT idempotency_key FROM batch_events WHERE event_id = 'ev-new'") == [
+        "nyquist.key.ev-new"]
+
+
+def test_healthz_reports_the_ledger_bounds(tmp_path):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    adapter.durable_store.configure_retention(max_age_s=1209600, max_rows=500000,
+                                              floor_s=259200, include_unacknowledged=True)
+    with box2_server(adapter) as addr:
+        status, health = _send(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n"
+                                     b"Connection: close\r\n\r\n")
+    assert status == 200
+    ret = health["retention"]
+    assert (ret["enabled"], ret["floor_s"], ret["max_rows"]) == (True, 259200.0, 500000)
+    assert ret["tables"]["batch_events"] == {"rows": 0, "oldest": None}

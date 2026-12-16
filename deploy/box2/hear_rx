@@ -14,6 +14,9 @@
 # Caps: address space (limits -v), peak RSS self-exit (--max-rss-mb, the supervisor restarts it), audio bytes
 # (--audio-cap-bytes), and the ZFS quota of the state dataset (start refuses a dataset without one, or one
 # with snapshots or auto-snapshot enabled: a snapshot would keep audio the sweep deleted).
+# Ledger (rx.sqlite3): batch events, receipts, refusals and durable records are pruned hourly past
+# hear_rx_retention_max_age_s or hear_rx_retention_max_rows per table (oldest first), but a row
+# younger than hear_rx_retention_floor_s is never deleted: the hub reads this ledger.
 # Unprivileged user, core dumps off, umask 077, niced, own CPU set. Disabled unless hear_rx_enable=YES.
 
 . /etc/rc.subr
@@ -41,6 +44,9 @@ load_rc_config $name
 : ${hear_rx_audio_cap_bytes:=268435456}
 : ${hear_rx_cpus:=1-7}                                  # CPU0 stays for interrupts, as bma_ml
 : ${hear_rx_niceness:=10}
+: ${hear_rx_retention_max_age_s:=1209600}               # ledger rows: 14 d at most ...
+: ${hear_rx_retention_max_rows:=500000}                 # ... and this many per table ...
+: ${hear_rx_retention_floor_s:=259200}                  # ... but never a row under 72 h (hub reader)
 : ${hear_rx_run:=/var/run}
 : ${hear_rx_log:=/var/log/hear_rx/hear_rx.log}
 
@@ -97,7 +103,9 @@ hear_rx_start() {
 		--batch-credentials-file "$hear_rx_credentials" \
 		--batch-raw-dir "$hear_rx_state/raw" --pool-root "$hear_rx_state/pool" \
 		--durable-store sqlite --durable-db "$hear_rx_state/rx.sqlite3" --durable-replay-interval-s 0 \
-		--durable-prune-interval-s 3600 --durable-retention-days 14
+		--durable-prune-interval-s 3600 --durable-retention-days 14 \
+		--retention-max-age-s "$hear_rx_retention_max_age_s" --retention-max-rows "$hear_rx_retention_max_rows" \
+		--retention-floor-s "$hear_rx_retention_floor_s"
 }
 
 hear_rx_stop() {
