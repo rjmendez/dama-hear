@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-mqtt-bridge-code.yaml
-# apply-mode server: 384032 B serialised; 384303 B of annotations against a 262144 B cap.
+# apply-mode server: 384026 B serialised; 384291 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: '7fe5d3f-dirty'
+    dama-hear/commit: '05e1c7d'
     dama-hear/source-sha256: '5930ab4cfc71e78df9bbbb5dfe6ac544ae7f66f020a43ee08aee903849fe8f29'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '384032'
+    dama-hear/serialised-bytes: '384026'
 data:
   hear__init__.py: |
     
