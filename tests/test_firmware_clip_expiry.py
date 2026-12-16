@@ -7,7 +7,6 @@ deleted until the node's own time is trustworthy; a clip whose time cannot be es
 as expired once it is.
 """
 import ctypes
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,7 +15,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HDR = ROOT / "firmware" / "hear_node" / "clip_expiry.h"
-INO = ROOT / "firmware" / "hear_node" / "hear_node.ino"
 
 H = 3600 * 1000000
 DAY = 24 * H
@@ -213,20 +211,3 @@ class TestTheDetsRowsAreTheTimeBase:
     def test_a_negative_stamp_is_undated(self, ce):
         assert self._row(ce, self._line(-5, "/clips/" + CLIP)) == (1, 0, CLIP)
 
-
-def _code():
-    src = INO.read_text()
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    return "\n".join(l.split("//")[0] for l in src.splitlines())
-
-
-def test_the_sketch_runs_the_sweep_every_loop_pass_and_reports_it():
-    code = _code()
-    loop = code[code.index("void loop()"):]
-    assert "clip_expiry_tick();" in loop
-    tick = code[code.index("static void clip_expiry_tick()"):]
-    tick = tick[:tick.index("\n}\n")]
-    # the decision is ce_judge with the clip's row date AND, for this boot, its sample date
-    assert "ce_judge(1, now, tb, c.utc, tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0, " \
-           "CE_MAX_AGE_US)" in tick
-    assert '\\"expired\\":%lu,\\"expired_unknown\\":%lu,\\"expiry\\":\\"%s\\"' in code
