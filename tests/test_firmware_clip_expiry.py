@@ -18,6 +18,7 @@ HDR = ROOT / "firmware" / "hear_node" / "clip_expiry.h"
 
 H = 3600 * 1000000
 DAY = 24 * H
+FLOOR = 1767225600000000         # CE_UTC_FLOOR_US, 2026-01-01T00:00:00Z
 NOW = 1797465600000000          # 2026-12-16T00:00:00Z
 DETS_HDR = ("node_id,utc_us,uptime_s,sample,pps_n,us_since_pps,trigger,flags,fs_hz,sketch_back,"
             "frame_hex,clip,clip_why,sync_sigma_ns,clock_state,anchor_age_us,boot_epoch_us,"
@@ -130,6 +131,15 @@ class TestTheRunningBootsClips:
 
     def test_an_undated_clip_of_this_boot_is_kept(self, ce):
         assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=0) == KEEP
+
+    def test_a_sample_date_before_2026_is_no_date(self, ce):
+        # The running boot's anchors mapped the sample to before CE_UTC_FLOOR_US: not a time.
+        # Undated, this boot's clip is kept rather than expired as "older than 24 h".
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=FLOOR - 1) == KEEP
+
+    def test_twin_a_sample_date_at_2026_is_a_date(self, ce):
+        # The first microsecond of 2026 is a date, and on 2026-12-16 a long-expired one.
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=FLOOR) == EXPIRE
 
     def test_a_future_sample_date_is_no_date(self, ce):
         assert _decide(ce, this_boot=1, sample_utc=NOW + 61 * 1000000) == KEEP

@@ -2302,7 +2302,11 @@ static void utc_yyyymmdd(int64_t utc_us, char *out, size_t n) {
   snprintf(out, n, "%04lld%02lu%02lu", y, m, d);
 }
 
+static void ce_release();   // the expiry sweep's held dets handle (below)
+
 static File csv_open(const char *path, const char *prev, const char *hdr) {
+  // A roll removes dets-prev.csv and renames dets.csv: never with the expiry sweep holding one.
+  ce_release();
   bool fresh = !SD.exists(path);
   if (!fresh) {
     File r = SD.open(path, FILE_READ);
@@ -3769,6 +3773,9 @@ static int sd_cache_prune(uint32_t incoming_bytes, const char *active_path) {
   root.close();
   qsort(ents, (size_t)n, sizeof(sd_cache_ent_t), sd_cache_ent_cmp);
   int gone = 0; bool clips_changed = false;
+  // dets-prev.csv / dets.csv are eviction candidates, and the expiry sweep may be holding one
+  // open: never delete a file under an open handle. The sweep reopens at its offset next pass.
+  if (n) ce_release();
   sd_cache_last_evicted[0] = 0;
   sd_cache_last_evicted_files = 0;
   for (int i = 0; i < n && !sd_cache_above_target(incoming_bytes); i++) {
@@ -3874,7 +3881,7 @@ static void clip_q_push(const char *path) {
 // Owner rule: audio is kept 24 h at most. A sweep runs every CE_SWEEP_MS once this node's own
 // UTC is trustworthy: it reads dets-prev.csv and dets.csv CE_READ_B bytes per loop pass to date
 // the clips the running boot did not write (clip_expiry.h says why the rows are the time base),
-// then deletes at most CE_DEL_PER_PASS expired clips per pass. Only names listed in CLIP_DIR and
+// stopping as soon as no clip is left undated, then deletes at most CE_DEL_PER_PASS expired clips per pass. Only names listed in CLIP_DIR and
 // ending .wav are ever removed; CSVs, gate.cfg and the spool are never offered. A rescan during a
 // sweep (another writer evicted) discards the dates it gathered and starts over, so a date can
 // never be lost between reading it and deciding on it.
@@ -3895,6 +3902,39 @@ static uint32_t    ce_next_ms = 0;
 static const char *ce_state = "idle";
 static char        ce_buf[CE_READ_B + 1];
 static const char *const CE_FILES[2] = {"/dets-prev.csv", "/dets.csv"};
+// The dets file being read, HELD OPEN across loop passes. Opening and seeking per 2 KiB read
+// walked the FAT cluster chain of a 13 MB dets-prev.csv from its start on every pass: nyquist's
+// first sweep (2026-12-16) dropped audio almost every second for ~15 min (drop_s 865), and every
+// boot paid it again. Held, each pass is one sequential read. Released at the end of each file,
+// whenever the sweep restarts or stops reading, and by csv_open() before any roll.
+static File        ce_fh;
+static int8_t      ce_fh_file = -1;
+static uint32_t    ce_opens = 0;         // diagnostics: handle opens (tests count them)
+
+static int         ce_carry = 0;        // bytes of an unfinished row kept at ce_buf[0]
+
+static void ce_release() {
+  if (ce_fh_file >= 0) ce_fh.close();
+  ce_fh_file = -1;
+  ce_carry = 0;
+}
+
+// Every handle on the card, shut before the volume goes away (/format: f_mount(NULL), f_mkfs,
+// SD.end()): the two writers, and the expiry sweep's held read handle -- left open, its FIL would
+// outlive the volume it points into. The sweep reopens on its next pass.
+static void sd_close_all() {
+  if (detf) { detf.flush(); detf.close(); }
+  if (scenef) { scenef.flush(); scenef.close(); }
+  ce_release();
+}
+
+// Is any clip on the card still waiting for a date from the dets files?
+static bool ce_need_dates() {
+  for (int i = 0; i < clip_q_n; i++)
+    if (!clip_q[i].utc && ce_is_clip_name(clip_q[i].nm) && !ce_this_boot(clip_q[i].nm, clip_rand))
+      return true;
+  return false;
+}
 
 static bool ce_time_now(int64_t *now) {
   uint64_t nowl = (uint64_t)esp_timer_get_time();
@@ -3903,20 +3943,29 @@ static bool ce_time_now(int64_t *now) {
 }
 
 // One bounded read of the current dets file. Returns true when that file is finished.
+// ce_buf[0, ce_carry) holds file bytes [pos, pos + ce_carry): the unfinished row the previous
+// read ended in. The next read appends after it, so the held handle only ever moves forward --
+// a backward seek in FatFs across a cluster boundary walks the chain from the start again.
 static bool ce_read_step() {
-  File f = SD.open(CE_FILES[ce_file], FILE_READ);
-  if (!f) return true;
-  uint32_t size = (uint32_t)f.size();
   uint32_t &pos = ce_off[ce_file];
   int &ucol = ce_ucol_f[ce_file], &ccol = ce_ccol_f[ce_file];
-  if (size < pos) { pos = 0; ucol = ccol = -1; }
-  if (pos >= size) { f.close(); return true; }
-  f.seek(pos);
-  int n = f.read((uint8_t *)ce_buf, CE_READ_B);
-  f.close();
-  if (n <= 0) return true;
-  bool eof = pos + (uint32_t)n >= size;
-  ce_buf[n] = 0;
+  if (ce_fh_file != (int8_t)ce_file) {
+    ce_release();
+    ce_fh = SD.open(CE_FILES[ce_file], FILE_READ);
+    if (!ce_fh) return true;
+    ce_fh_file = (int8_t)ce_file;
+    ce_opens++;
+    uint32_t size = (uint32_t)ce_fh.size();
+    if (size < pos) { pos = 0; ucol = ccol = -1; }
+    if (pos >= size) { ce_release(); return true; }
+    if (pos) ce_fh.seek(pos);   // once per file per sweep, not per read
+  }
+  uint32_t size = (uint32_t)ce_fh.size();
+  int n = ce_fh.read((uint8_t *)ce_buf + ce_carry, CE_READ_B - ce_carry);
+  if (n <= 0) { ce_release(); return true; }   // an unfinished last row waits for the next sweep
+  int m = ce_carry + n;
+  bool eof = pos + (uint32_t)m >= size;
+  ce_buf[m] = 0;
   char *line = ce_buf;
   char *nl;
   int used = 0;
@@ -3924,7 +3973,9 @@ static bool ce_read_step() {
     *nl = 0;
     if (pos + (uint32_t)(line - ce_buf) == 0) {
       // The header names the columns; a file without utc_us and clip dates nothing.
-      if (!ce_header_cols(line, &ucol, &ccol)) { ucol = ccol = -1; pos = size; return true; }
+      if (!ce_header_cols(line, &ucol, &ccol)) {
+        ucol = ccol = -1; pos = size; ce_release(); return true;
+      }
     } else if (ucol >= 0) {
       int64_t utc = 0; char base[64];
       if (ce_row(line, ucol, ccol, &utc, base, sizeof base) && utc) {
@@ -3938,12 +3989,16 @@ static bool ce_read_step() {
   if (used == 0) {
     // No newline in a whole buffer: not a row this node writes. Step over it -- unless it is the
     // unfinished last line, which the next sweep reads once it is complete.
-    if (eof) return true;
-    pos += (uint32_t)n;
+    if (eof || m < CE_READ_B) { ce_release(); return true; }
+    pos += (uint32_t)m;
+    ce_carry = 0;
     return false;
   }
   pos += (uint32_t)used;
-  return eof && used == n;
+  ce_carry = m - used;
+  memmove(ce_buf, ce_buf + used, (size_t)ce_carry);
+  if (eof) { ce_release(); return true; }
+  return false;
 }
 
 // The clip's sample index through the running boot's anchors; 0 when not mappable.
@@ -3958,24 +4013,26 @@ static void clip_expiry_tick() {
   if ((int32_t)(millis() - ce_next_ms) < 0) return;
   int64_t now = 0;
   if (!ce_time_now(&now)) {
+    ce_release();
     ce_state = "wait_time"; ce_phase = CE_PH_START;
     ce_next_ms = millis() + CE_WAIT_MS;
     return;
   }
-  if (ce_phase != CE_PH_START && ce_gen != clip_q_gen) ce_phase = CE_PH_START;
+  if (ce_phase != CE_PH_START && ce_gen != clip_q_gen) { ce_release(); ce_phase = CE_PH_START; }
   if (ce_phase == CE_PH_START) {
     ce_gen = clip_q_gen;
-    bool need = false;
-    for (int i = 0; i < clip_q_n && !need; i++)
-      need = !clip_q[i].utc && ce_is_clip_name(clip_q[i].nm) &&
-             !ce_this_boot(clip_q[i].nm, clip_rand);
+    bool need = ce_need_dates();
     ce_file = 0; ce_i = 0;
     ce_phase = need ? CE_PH_READ : CE_PH_DELETE;
     ce_state = need ? "reading" : "deciding";
     return;
   }
   if (ce_phase == CE_PH_READ) {
-    if (ce_read_step() && ++ce_file >= 2) { ce_phase = CE_PH_DELETE; ce_state = "deciding"; }
+    bool done = ce_read_step() && ++ce_file >= 2;
+    // Every clip dated: the rest of the files cannot change a decision. Their offsets stay where
+    // they are, so the next sweep goes on from there.
+    if (!done && !ce_need_dates()) done = true;
+    if (done) { ce_release(); ce_phase = CE_PH_DELETE; ce_state = "deciding"; }
     return;
   }
   int gone = 0;
@@ -5804,8 +5861,7 @@ void setup() {
     uint64_t before = SD.totalBytes();
     // Every handle must be shut first, or FatFs flushes a dirty FAT onto a volume that is about
     // to stop existing.
-    if (detf) { detf.flush(); detf.close(); }
-    if (scenef) { scenef.flush(); scenef.close(); }
+    sd_close_all();
     logln("sd    FORMAT requested -- closing files and unmounting");
     // f_mkfs blocks loop() for seconds, so PPS edges pass uncounted and the interval spanning the
     // format lands in pps_int_max. Same discard the pin probes needed: mach came back from its
