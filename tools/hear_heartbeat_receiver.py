@@ -1019,7 +1019,8 @@ class SqliteDurableRecordStore(DurableRecordStore):
     )
 
     def configure_retention(self, *, max_age_s: float, max_rows: int, floor_s: float,
-                            include_unacknowledged: bool, sweep_limit: int = 5000) -> None:
+                            include_unacknowledged: bool, sweep_limit: int = 5000,
+                            max_batches: int = 50) -> None:
         """Turn on prune_retention(). Raises ValueError for a policy that could delete a row
         younger than the floor, that bounds nothing, or that is not a finite number."""
         for name, value in (("floor", floor_s), ("max age", max_age_s)):
@@ -1033,81 +1034,117 @@ class SqliteDurableRecordStore(DurableRecordStore):
             raise ValueError("retention needs a max age or a max row count")
         if sweep_limit < 1:
             raise ValueError("retention sweep limit must be at least 1, got %r" % (sweep_limit,))
+        if max_batches < 1:
+            raise ValueError("retention max batches must be at least 1, got %r" % (max_batches,))
         self.retention = {"max_age_s": float(max_age_s), "max_rows": int(max_rows),
                           "floor_s": float(floor_s),
                           "include_unacknowledged": bool(include_unacknowledged),
-                          "sweep_limit": int(sweep_limit)}
+                          "sweep_limit": int(sweep_limit), "max_batches": int(max_batches)}
         self._retention_last: Dict[str, Any] = {}
+
+    _HWM_KEY = "retention_hwm:"
 
     def prune_retention(self, now: Optional[datetime] = None) -> Dict[str, int]:
         """Delete rows past the max age, then the oldest rows past the row cap, per table, never
         a row under the floor. durable_records is included only when the cache is off
         (include_unacknowledged): otherwise prune_acknowledged() owns it.
 
-        The wall clock is not trusted on its own. Ages are measured from min(now, the table's
-        newest stored timestamp), so a clock stepped forward cannot age the whole ledger out;
-        a table whose newest row is ahead of now (clock stepped back) is skipped for the sweep;
-        and a row inserted after any row inside the floor is kept whatever its timestamp says
-        (a row written while the clock was slow is not "old"). At most sweep_limit rows go per
-        table per sweep. Returns rows deleted per table; held_<table> counts rows the cap wanted
-        but the floor kept, skipped_<table> marks a table skipped for the clock."""
+        The wall clock is not trusted on its own:
+        - ages are measured from ref = min(now, the table's newest stored timestamp); a table
+          whose newest row is ahead of now (clock stepped back) is skipped (skipped_<table>);
+        - ref may not run more than the floor ahead of the last sweep's high-water mark (kept in
+          durable_meta, so it survives restarts). If it does, the clock jumped forward and the
+          rows written before the jump would all look old: the table is skipped and flagged
+          (clock_jump_<table>) until the first row beyond the jump is itself a floor old by the
+          new clock -- by then every pre-jump row is at least a floor old in real time;
+        - a row inserted after any row inside the floor is never deleted, whatever its
+          timestamp says (a row written while the clock was slow is not "old").
+        Rows go in batches of sweep_limit, each its own transaction (the store lock is released
+        in between), up to max_batches per table per sweep; backlog_<table> marks a table that
+        still had rows to delete. held_<table> counts rows the cap wanted but the floor kept."""
         policy = getattr(self, "retention", None)
         if not policy:
             return {}
         now_iso = _iso(now or datetime.now(timezone.utc))
+        floor = timedelta(seconds=policy["floor_s"])
         out: Dict[str, int] = {}
-        with self._lock, self._transaction() as con:
-            for table, when, key, children in self._RETAINED:
-                if table == "durable_records" and not policy["include_unacknowledged"]:
-                    continue
+        for table, when, key, children in self._RETAINED:
+            if table == "durable_records" and not policy["include_unacknowledged"]:
+                continue
+            with self._lock, self._reading() as con:
                 newest = con.execute("SELECT MAX(%s) FROM %s" % (when, table)).fetchone()[0]
-                if newest is None:
-                    out[table] = 0
+                hwm_row = con.execute("SELECT value FROM durable_meta WHERE key = ?",
+                                      (self._HWM_KEY + table,)).fetchone()
+            out[table] = 0
+            if newest is None:
+                continue
+            try:
+                ref = _parse_utc(str(newest))
+                hwm = _parse_utc(str(hwm_row[0])) if hwm_row else None
+            except ValueError:
+                out["skipped_" + table] = 1
+                continue
+            if str(newest) > now_iso:
+                out["skipped_" + table] = 1
+                continue
+            if hwm is not None and ref > hwm + floor:
+                with self._lock, self._reading() as con:
+                    first = con.execute("SELECT MIN(%s) FROM %s WHERE %s > ?" % (when, table, when),
+                                        (_iso(hwm + floor),)).fetchone()[0]
+                if _iso(_parse_utc(str(first)) + floor) > now_iso:
+                    out["clock_jump_" + table] = 1
                     continue
-                try:
-                    ref = _parse_utc(str(newest))
-                except ValueError:
-                    ref = None
-                if ref is None or str(newest) > now_iso:
-                    out[table] = 0
-                    out["skipped_" + table] = 1
-                    continue
-                floor_cut = _iso(ref - timedelta(seconds=policy["floor_s"]))
-                guard = con.execute("SELECT MIN(rowid) FROM %s WHERE %s >= ?" % (table, when),
-                                    (floor_cut,)).fetchone()[0]
-                eligible = "%s < ?" % when + ("" if guard is None else " AND rowid < %d" % guard)
-                limit = policy["sweep_limit"]
-                doomed: list[str] = []
-                if policy["max_age_s"] > 0:
-                    age_cut = _iso(ref - timedelta(seconds=policy["max_age_s"]))
-                    doomed += [r[0] for r in con.execute(
-                        "SELECT %s FROM %s WHERE %s AND %s < ? ORDER BY %s, %s LIMIT ?"
-                        % (key, table, eligible, when, when, key),
-                        (floor_cut, age_cut, limit))]
-                held = 0
-                if policy["max_rows"] > 0 and len(doomed) < limit:
-                    total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
-                    excess = total - len(doomed) - policy["max_rows"]
-                    if excess > 0:
-                        gone = set(doomed)
-                        extra = [r[0] for r in con.execute(
-                            "SELECT %s FROM %s WHERE %s ORDER BY %s, %s LIMIT ?"
-                            % (key, table, eligible, when, key),
-                            (floor_cut, excess + len(gone)))
-                            if r[0] not in gone][:excess]
-                        held = excess - len(extra)
-                        doomed += extra[:limit - len(doomed)]
-                for start in range(0, len(doomed), 500):
-                    part = doomed[start:start + 500]
-                    marks = ",".join("?" for _ in part)
-                    for child in children:
-                        con.execute("DELETE FROM %s WHERE %s IN (%s)" % (child, key, marks), part)
-                    con.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, key, marks), part)
-                out[table] = len(doomed)
+            for _ in range(policy["max_batches"]):
+                deleted, held = self._prune_batch(table, when, key, children, ref, policy)
+                out[table] += deleted
                 if held:
                     out["held_" + table] = held
+                if deleted < policy["sweep_limit"]:
+                    break
+            else:
+                out["backlog_" + table] = 1
+            with self._lock, self._transaction() as con:
+                con.execute("INSERT OR REPLACE INTO durable_meta (key, value) VALUES (?, ?)",
+                            (self._HWM_KEY + table, _iso(max(ref, hwm or ref))))
         self._retention_last = {"at": now_iso, **out}
         return out
+
+    def _prune_batch(self, table: str, when: str, key: str, children: Sequence[str],
+                     ref: datetime, policy: Mapping[str, Any]) -> tuple[int, int]:
+        """One transaction: at most sweep_limit rows of one table. Returns (deleted, held)."""
+        limit = policy["sweep_limit"]
+        floor_cut = _iso(ref - timedelta(seconds=policy["floor_s"]))
+        with self._lock, self._transaction() as con:
+            guard = con.execute("SELECT MIN(rowid) FROM %s WHERE %s >= ?" % (table, when),
+                                (floor_cut,)).fetchone()[0]
+            eligible = "%s < ?" % when + ("" if guard is None else " AND rowid < %d" % guard)
+            doomed: list[str] = []
+            if policy["max_age_s"] > 0:
+                age_cut = _iso(ref - timedelta(seconds=policy["max_age_s"]))
+                doomed += [r[0] for r in con.execute(
+                    "SELECT %s FROM %s WHERE %s AND %s < ? ORDER BY %s, %s LIMIT ?"
+                    % (key, table, eligible, when, when, key),
+                    (floor_cut, age_cut, limit))]
+            held = 0
+            if policy["max_rows"] > 0 and len(doomed) < limit:
+                total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+                excess = total - len(doomed) - policy["max_rows"]
+                if excess > 0:
+                    gone = set(doomed)
+                    extra = [r[0] for r in con.execute(
+                        "SELECT %s FROM %s WHERE %s ORDER BY %s, %s LIMIT ?"
+                        % (key, table, eligible, when, key),
+                        (floor_cut, excess + len(gone)))
+                        if r[0] not in gone][:excess]
+                    held = excess - len(extra)
+                    doomed += extra[:limit - len(doomed)]
+            for start in range(0, len(doomed), 500):
+                part = doomed[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for child in children:
+                    con.execute("DELETE FROM %s WHERE %s IN (%s)" % (child, key, marks), part)
+                con.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, key, marks), part)
+        return len(doomed), held
 
     def retention_health(self) -> Dict[str, Any]:
         policy = getattr(self, "retention", None)

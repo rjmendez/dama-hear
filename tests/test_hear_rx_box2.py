@@ -1475,15 +1475,56 @@ def test_a_row_written_while_the_clock_was_slow_is_not_old(tmp_path):
         "e2", "now", "slow"]
 
 
-def test_each_sweep_deletes_at_most_the_sweep_limit(tmp_path):
+def _five_old_rows(tmp_path, **kw):
     store = _ledger(tmp_path)
     store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=True, sweep_limit=2)
+                              include_unacknowledged=True, sweep_limit=2, **kw)
     for n in range(5):
         _event(store, "old%d" % n, _ago(days=20 + n))
     _event(store, "now", _ago(minutes=1))
-    assert [store.prune_retention(now=NOW)["batch_events"] for _ in range(4)] == [2, 2, 1, 0]
+    return store
+
+
+def test_each_sweep_deletes_at_most_sweep_limit_times_max_batches(tmp_path):
+    store = _five_old_rows(tmp_path, max_batches=1)
+    got = [store.prune_retention(now=NOW) for _ in range(4)]
+    assert [g["batch_events"] for g in got] == [2, 2, 1, 0]
+    assert [g.get("backlog_batch_events") for g in got] == [1, 1, None, None]
     assert _ids(store, "SELECT event_id FROM batch_events") == ["now"]
+
+
+def test_a_sweep_runs_batches_until_it_keeps_up(tmp_path):
+    store = _five_old_rows(tmp_path)
+    got = store.prune_retention(now=NOW)
+    assert (got["batch_events"], got.get("backlog_batch_events")) == (5, None)
+    assert _ids(store, "SELECT event_id FROM batch_events") == ["now"]
+
+
+def test_a_forward_jump_with_one_new_write_does_not_age_out_recent_rows(tmp_path):
+    store = _sixty_day_ledger(tmp_path)
+    assert store.prune_retention(now=NOW)["batch_events"] == 2        # sets the high-water mark
+    jumped = NOW + timedelta(days=400)
+    _event(store, "after-jump", HR._iso(jumped))
+    got = store.prune_retention(now=jumped + timedelta(hours=1))
+    assert (got["batch_events"], got["clock_jump_batch_events"]) == (0, 1)
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY event_id") == [
+        "after-jump", "e2", "now"]
+    # Once the first post-jump row is a floor old by the new clock, every pre-jump row is at
+    # least a floor old in real time, and the sweep resumes.
+    later = store.prune_retention(now=jumped + timedelta(hours=72))
+    assert (later["batch_events"], later.get("clock_jump_batch_events")) == (2, None)
+    assert _ids(store, "SELECT event_id FROM batch_events") == ["after-jump"]
+
+
+def test_the_high_water_mark_survives_a_restart(tmp_path):
+    store = _sixty_day_ledger(tmp_path)
+    store.prune_retention(now=NOW)
+    jumped = NOW + timedelta(days=400)
+    _event(store, "after-jump", HR._iso(jumped))
+    reopened = _ledger(tmp_path)
+    reopened.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                                 include_unacknowledged=True)
+    assert reopened.prune_retention(now=jumped)["clock_jump_batch_events"] == 1
 
 
 @pytest.mark.parametrize("kw,why", [
@@ -1493,6 +1534,8 @@ def test_each_sweep_deletes_at_most_the_sweep_limit(tmp_path):
      "retention max age must be a finite number"),
     ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": 3600, "sweep_limit": 0},
      "retention sweep limit must be at least 1"),
+    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": 3600, "max_batches": 0},
+     "retention max batches must be at least 1"),
     ({"max_age_s": 3600 * 24, "max_rows": 0, "floor_s": 3600 * 72},
      "retention max age 86400 s is under the floor 259200 s"),
     ({"max_age_s": 86400, "max_rows": 0, "floor_s": 60}, "retention floor must be at least 3600 s"),
@@ -1509,7 +1552,7 @@ def test_a_sound_policy_is_taken(tmp_path):
                               include_unacknowledged=True)
     assert store.retention == {"max_age_s": 1209600.0, "max_rows": 500000,
                                "floor_s": 259200.0, "include_unacknowledged": True,
-                               "sweep_limit": 5000}
+                               "sweep_limit": 5000, "max_batches": 50}
 
 
 def test_rc_bounds_the_ledger_with_a_72h_floor():
