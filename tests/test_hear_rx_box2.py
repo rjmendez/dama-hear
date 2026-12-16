@@ -965,6 +965,14 @@ def test_rc_starts_the_receiver_as_an_unprivileged_user(tmp_path):
     assert calls.startswith("limits -v 2560m daemon -f -H -r -R 5 -u hearrx -t hear_rx ")
 
 
+def test_rc_caps_the_receiver_itself_not_only_its_supervisor(tmp_path):
+    # daemon -u resets rlimits through the login class: box2 ran the receiver at vmemoryuse
+    # infinity under a 2621440 KB supervisor. The cap must be in the command daemon runs.
+    out, calls = _run_rc(tmp_path, uid="1005")
+    child = calls.split(" -o %s " % (tmp_path / "log" / "rx.log"), 1)[1]
+    assert child.startswith("limits -v 2560m env HEAR_SILERO_VAD_MODEL=")
+
+
 @pytest.mark.parametrize("snapshots,autosnap", [("zroot/hear_rx@daily", "false"),
                                                 ("", "-"), ("", "true")])
 def test_rc_refuses_a_dataset_with_snapshots_or_auto_snapshot(tmp_path, snapshots, autosnap):
@@ -1286,3 +1294,10 @@ def test_rc_starts_the_tunnel_under_a_2048m_address_space_cap(tmp_path):
 def test_a_sysrc_tunnel_vmem_overrides_the_default(tmp_path):
     rc, calls = _run_tunnel_rc(tmp_path, hear_rx_tunnel_vmem="3072m")
     assert (rc, calls.startswith("limits -v 3072m daemon ")) == (0, True)
+
+
+def test_rc_caps_cloudflared_itself_not_only_its_supervisor(tmp_path):
+    # box2: daemon at vmemoryuse 2097152 KB, cloudflared under it at infinity.
+    rc, calls = _run_tunnel_rc(tmp_path)
+    child = calls.split(" -o %s " % (tmp_path / "log" / "tunnel.log"), 1)[1]
+    assert (rc, child.startswith("limits -v 2048m /bin/sh -c ")) == (0, True)

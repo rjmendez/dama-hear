@@ -25,7 +25,7 @@ load_rc_config $name
 : ${hear_rx_tunnel_service_user:=hearcf}
 : ${hear_rx_tunnel_metrics:=127.0.0.1:5052}
 # Address space, not memory: on box2, 2026-12-16, cloudflared 2026.10.7 ran at VSZ 1336 MB with
-# RSS 48 MB under the old 1536m cap, too little headroom for a process that maps more as it runs.
+# RSS 48 MB (not yet capped, see start): 1536m would leave too little headroom once it binds.
 : ${hear_rx_tunnel_vmem:=2048m}
 : ${hear_rx_tunnel_gomemlimit:=128MiB}
 : ${hear_rx_tunnel_run:=/var/run}
@@ -50,10 +50,13 @@ hear_rx_tunnel_start() {
 	TUNNEL_TOKEN=$(cat "$t") || return 1
 	[ -n "$TUNNEL_TOKEN" ] || { echo "refused: $t is empty"; return 1; }
 	export TUNNEL_TOKEN
+	# Inner limits: daemon -u resets resource limits through the login class, so the outer one binds
+	# only the supervisor (box2, 2026-12-16: daemon 2097152 KB, cloudflared infinity). See hear_rx.
 	GOMEMLIMIT="$hear_rx_tunnel_gomemlimit" limits -v "$hear_rx_tunnel_vmem" \
 	daemon -f -H -r -R 10 -u "$hear_rx_tunnel_service_user" -t hear_rx_tunnel \
 		-P "$hear_rx_tunnel_run/hear_rx_tunnel.pid" -p "$hear_rx_tunnel_run/hear_rx_tunnel.child.pid" \
 		-o "$hear_rx_tunnel_log" \
+		limits -v "$hear_rx_tunnel_vmem" \
 		/bin/sh -c 'ulimit -c 0 && exec "$@"' sh \
 		"$hear_rx_tunnel_bin" tunnel --no-autoupdate --edge-ip-version 4 \
 		--metrics "$hear_rx_tunnel_metrics" --loglevel info run
