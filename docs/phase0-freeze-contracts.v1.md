@@ -14,14 +14,14 @@ python3 tools/freeze_contracts.py --check
 
 | section | sha256 |
 | --- | --- |
-| baseline | cc7495bb4044e003e5bb1693bedc95850b3ec04a5bf9bbe0a66354d06cb9346d |
+| baseline | 61b6c658d9220d8bfb655d5fba5cadef9d8909ab0fca744f628ecdd59bdc010e |
 | wire_profiles | 4ea3d122ddf5d4f736624acd394fec2a82a8cec8550fc63c36f1af1e6502bbba |
 | firmware_build_metadata | 5c602c8a5f2b82ccd22d25a29975804c5b42d3d71d12f9b5a921722d625a500c |
 | schemas | 093cdafddb09365291f71e7fc02ca1a9018253a9e5e9a3af0a8781ff7ada3eb9 |
 | published_contracts | a87c434d400f4f31ec4cc252761fff18ee14355a8170cf80133ef72315c082f3 |
 | mqtt_topics | 800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8 |
 | redis_keys | d7ca4d6fb110a1d3587adf6357413412444957728ae13cefe047279c85729a03 |
-| kubernetes_and_pvc_layout | f0bc8d1faf3dfe7084485417b0b505e0317dfc8da82c9d72b27b04a4efcdb5d7 |
+| kubernetes_and_pvc_layout | 973d4740a223801eac024f21466e7b3fab322ea1f0a22b00571d542e9b4fa36a |
 | corpus_fixture_metadata | 52ddc9da76e76e5b920512c82bb9529b9075fea44faa6ce526d9347b35550af0 |
 
 ## Compatibility
@@ -227,10 +227,10 @@ Manifest hashes:
 | --- | --- | --- |
 | deploy/k8s/hear-annotate.yaml | 40926 | 43537c445a510b443e4d28e1c0bb592347c58da5713f38bba1c8b4a4c74e118e |
 | deploy/k8s/hear-birdnet.yaml | 7474 | 9a4265e78c5c03e10a563b1a178582492e3f0aeef0c47f630f56fe23c06c6aa5 |
-| deploy/k8s/hear-drain.yaml | 19588 | af67cf80b27831423574f9f0c1b8d3a06bb14f1ed6e987b295d0289451ed8b12 |
+| deploy/k8s/hear-drain.yaml | 19586 | 36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54 |
 | deploy/k8s/hear-embed.yaml | 9190 | 1f3e86e8d5d1f57f4bc5d8d4ca6adb958671f5a65c7db7b21e47225916d465ad |
-| deploy/k8s/hear-heartbeat.yaml | 7291 | 52465afcacf4d636f5fafc47cc632a19c6bca3993e07460d190ea8841890d158 |
-| deploy/k8s/hear-mqtt-bridge.yaml | 6436 | ce333992abb710efe9baa5a8fea3c7a658349ae969d72f2bfeb0485fa0c72f8d |
+| deploy/k8s/hear-heartbeat.yaml | 7399 | 940c16b04a77df7f39d1d6f32d4b32a7465d65e25893f3a1c6c2001126e4d496 |
+| deploy/k8s/hear-mqtt-bridge.yaml | 6546 | 824a8134c4b98ebe0609925ee68ed2c98ccf8a5a0ca644a6a8c8132ede784dcd |
 | deploy/k8s/hear-pool-backup.yaml | 15918 | 269a57100ca6078c5b5321cf2d13780fb70d46b440c2b2ecd3db940cb45efb26 |
 | deploy/k8s/hear-score.yaml | 11126 | 03c0713d22b23d3f06177c79ca6d612925768c98d566f012fc01d209de5dcf0d |
 | deploy/k8s/hear-tag.yaml | 15625 | 367ed67528bb15a5dd652bf924db0af409a8f65c1b00128c0a3b14e990be1890 |

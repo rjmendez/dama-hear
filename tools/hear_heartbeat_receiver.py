@@ -30,13 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
-import redis
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hear.ingest import observability as IO
 from hear.ingest import batch as IB
 from hear.ingest import clipupload as CU
 from hear.ingest import envelope as EV
+from hear.ingest import audio_guard as AG
 
 logger = logging.getLogger("hear-heartbeat")
 
@@ -47,6 +46,11 @@ AUTH_TOKEN = os.environ.get("HEAR_HEARTBEAT_TOKEN")
 BATCH_CREDENTIALS_FILE = os.environ.get("HEAR_BATCH_CREDENTIALS_FILE")
 BATCH_RAW_DIR = os.environ.get("HEAR_BATCH_RAW_DIR", "/state/ingest-batch/raw")
 BATCH_POOL_ROOT = os.environ.get("HEAR_BATCH_POOL_ROOT", "/pool/corpus")
+#: Which speech detector gates clip storage: auto (Silero, else band-energy), silero (Silero or
+#: nothing: clips are refused while it cannot load), band_energy. See hear/privacy/purge.py.
+VAD_ENGINE = (os.environ.get("HEAR_VAD_ENGINE", "auto") or "auto").strip().lower()
+#: How long a failed detector load is remembered before the next attempt.
+VAD_RETRY_S = 60.0
 BATCH_ROUTE = "/v1/ingest/batches"
 BATCH_ALIAS_ROUTE = "/ingest/batch"
 BATCH_ADAPTER_NAME = "ingest-batch"
@@ -1537,10 +1541,30 @@ class BatchClipPromoter:
     _CLIP_KEYS = ("clip", "clip_path", "clip_name")
 
     def __init__(self, *, pool_root: str = BATCH_POOL_ROOT,
-                 audit_log: Optional[str] = None, vad: Any = None):
+                 audit_log: Optional[str] = None, vad: Any = None,
+                 vad_engine: str = VAD_ENGINE,
+                 vad_loader: Optional[Callable[[str], Any]] = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.pool_root = os.path.abspath(pool_root)
         self.audit_log = audit_log or os.path.join(self.pool_root, "clips", "vad_purge.jsonl")
         self._vad = vad
+        self.vad_engine = vad_engine
+        self._vad_loader = vad_loader
+        self._vad_error: Optional[str] = None
+        self._vad_failed_at: Optional[float] = None
+        self._clock = clock
+        #: Privacy outcome counters, exported on /metrics and /healthz.
+        self.counters: Dict[str, int] = {
+            "clip_promoted": 0,
+            "clip_purged_speech": 0,
+            "clip_purged_fail_closed": 0,
+            "clip_purged_speech_check_unavailable": 0,
+            "clip_refused_not_canonical": 0,
+            "clip_refused_speech_check_unavailable": 0,
+            "clip_refused_audio_retention": 0,
+            "clip_discarded_on_error": 0,
+            "batch_refused_audio": 0,
+        }
 
     def _modules(self):
         from hear import clips as clip_store
@@ -1549,11 +1573,40 @@ class BatchClipPromoter:
         return clip_store, node_identity, privacy_purge
 
     def _load_vad(self) -> Any:
+        """The speech detector, or an exception. A failed load is cached for VAD_RETRY_S so a
+        missing model costs one attempt a minute, not one per request."""
         if self._vad is not None:
             return self._vad
-        _clip_store, _node_identity, privacy_purge = self._modules()
-        self._vad = privacy_purge.load_vad("auto")
+        if self._vad_failed_at is not None and \
+                self._clock() - self._vad_failed_at < VAD_RETRY_S:
+            raise BatchPromotionError("speech check unavailable: %s" % self._vad_error)
+        try:
+            if self._vad_loader is not None:
+                vad = self._vad_loader(self.vad_engine)
+            else:
+                _clip_store, _node_identity, privacy_purge = self._modules()
+                vad = privacy_purge.load_vad(self.vad_engine)
+        except Exception as exc:
+            self._vad_error = "%s: %s" % (type(exc).__name__, exc)
+            self._vad_failed_at = self._clock()
+            raise BatchPromotionError("speech check unavailable: %s" % self._vad_error) from exc
+        self._vad = vad
+        self._vad_error = None
+        self._vad_failed_at = None
         return self._vad
+
+    def speech_check_error(self) -> Optional[str]:
+        """None when the detector is loaded (loading it if needed); otherwise why it is not."""
+        try:
+            self._load_vad()
+        except BatchPromotionError:
+            return self._vad_error or "unknown"
+        return None
+
+    def speech_check_health(self) -> Dict[str, Any]:
+        return {"engine_requested": self.vad_engine,
+                "engine": getattr(self._vad, "name", None),
+                "error": self._vad_error}
 
     @staticmethod
     def _mapping(value: Any) -> Optional[Mapping[str, Any]]:
@@ -1738,13 +1791,38 @@ class BatchClipPromoter:
                 clip_key=clip["clip_key"],
                 reason="already_purged",
             )
+        scored_body, problem = _canonical_clip_wav(clip["body"])
+        if problem is not None:
+            # The speech check reads the data chunk only, as a channel mean: any body where
+            # that is not every byte after a 44-byte mono header (stereo, extra chunks, bytes
+            # after the data) could keep audio the check never heard. Never stored.
+            self.counters["clip_refused_not_canonical"] += 1
+            logger.warning("clip %s not stored: %s", clip["parts"]["basename"], problem)
+            return store.batch_store_promotion(event_id=event_id, state="purged",
+                                               clip_key=clip["clip_key"],
+                                               reason="clip_not_canonical_wav")
+        try:
+            vad = self._load_vad()
+            unavailable = False
+        except BatchPromotionError as exc:
+            # Fail closed: no detector, no storage. The clip is scored by a detector that
+            # always raises, so purge_wav_bytes() takes its own fail-closed branch and writes the
+            # same receipt (`vad_inference_error`) any other detector fault would.
+            vad = _UnavailableVad(self.vad_engine, str(exc))
+            unavailable = True
         receipt = privacy_purge.purge_wav_bytes(
-            clip["body"],
+            scored_body,
             node=clip["node"],
             clip=clip["parts"]["basename"],
-            vad=self._load_vad(),
+            vad=vad,
         )
         if receipt is not None:
+            if unavailable:
+                self.counters["clip_purged_speech_check_unavailable"] += 1
+            elif receipt.fail_closed_reason:
+                self.counters["clip_purged_fail_closed"] += 1
+            else:
+                self.counters["clip_purged_speech"] += 1
             privacy_purge.append_receipt(
                 self.audit_log,
                 replace(receipt, clip_key=clip["clip_key"], clip=clip["parts"]["basename"],
@@ -1775,8 +1853,60 @@ class BatchClipPromoter:
                     ),
                 ),
             )
+        self.counters["clip_promoted"] += 1
         return store.batch_store_promotion(event_id=event_id, state="promoted",
                                            clip_key=clip["clip_key"], pool_path=rel)
+
+
+#: Header rates a clip may carry: the speech check's own rates. The firmware writes
+#: lrint(fs_timebase() * 3), and fs_timebase() is the measured acquisition rate once it has a
+#: clean window, so its 48 kHz header drifts by a few Hz; 0.1 % covers that.
+CLIP_RATES_NOMINAL_HZ = (48000, 16000)
+CLIP_RATE_TOLERANCE = 0.001
+
+
+def _canonical_clip_wav(body: bytes) -> tuple[bytes, Optional[str]]:
+    """(bytes to score, None) for the firmware's own clip layout, else (b"", why not).
+
+    The layout is `wav_header()` in firmware/hear_node/hear_node.ino: a 44-byte PCM header,
+    mono, 16-bit, then `data` running to the end of the body. Only that is accepted, so the
+    samples the speech check scores are every byte that would be stored. A header rate within
+    CLIP_RATE_TOLERANCE of 48 or 16 kHz is scored at that nominal rate (the copy handed to the
+    check has the nominal rate; the stored body is unchanged)."""
+    import struct
+    if len(body) < 46:
+        return b"", "body is %d B, shorter than a header and one sample" % len(body)
+    (riff, riff_len, wave_fmt, fmt_len, fmt, channels, rate, byte_rate, align, bits, data,
+     data_len) = struct.unpack("<4sI8sIHHIIHH4sI", body[:44])
+    want = {"riff": (riff, b"RIFF"), "wave": (wave_fmt, b"WAVEfmt "), "fmt_len": (fmt_len, 16),
+            "format": (fmt, 1), "channels": (channels, 1), "bits": (bits, 16),
+            "block_align": (align, 2), "data": (data, b"data"),
+            "riff_len": (riff_len, len(body) - 8), "data_len": (data_len, len(body) - 44),
+            "byte_rate": (byte_rate, rate * 2)}
+    for name, (got, expected) in want.items():
+        if got != expected:
+            return b"", "%s is %r, the firmware writes %r" % (name, got, expected)
+    nominal = next((r for r in CLIP_RATES_NOMINAL_HZ
+                    if abs(rate - r) <= r * CLIP_RATE_TOLERANCE), None)
+    if nominal is None:
+        return b"", "rate %d Hz is not a clip rate %r" % (rate, CLIP_RATES_NOMINAL_HZ)
+    if data_len % 2:
+        return b"", "data is %d B, not whole 16-bit samples" % data_len
+    if rate == nominal:
+        return body, None
+    head = struct.pack("<II", nominal, nominal * 2)
+    return body[:24] + head + body[32:], None
+
+
+class _UnavailableVad:
+    """Stands in for a detector that could not be loaded: every score attempt raises."""
+
+    def __init__(self, engine: str, error: str):
+        self.name = "unavailable:%s" % engine
+        self.error = error
+
+    def detect(self, samples: Any, rate: int) -> Any:
+        raise RuntimeError(self.error)
 
 
 class BatchIngestAdapter:
@@ -1789,11 +1919,35 @@ class BatchIngestAdapter:
                  metrics: Optional[IO.IngestMetrics] = None,
                  load_error: Optional[str] = None,
                  before_receipt_store: Optional[Callable[[], None]] = None,
-                 vad: Any = None):
+                 vad: Any = None,
+                 vad_engine: str = VAD_ENGINE,
+                 vad_loader: Optional[Callable[[str], Any]] = None,
+                 audio_max_age_s: float = AG.DEFAULT_MAX_AGE_S,
+                 audio_sweep_interval_s: float = AG.DEFAULT_INTERVAL_S,
+                 audio_cap_bytes: Optional[int] = None,
+                 batch_audio: str = "accept",
+                 retention_clock: Callable[[], float] = time.time):
         self.durable_store = durable_store
         self.credential_store = credential_store
         self.raw_root = os.path.abspath(raw_root)
-        self.promoter = BatchClipPromoter(pool_root=pool_root, vad=vad)
+        self.promoter = BatchClipPromoter(pool_root=pool_root, vad=vad, vad_engine=vad_engine,
+                                          vad_loader=vad_loader)
+        if batch_audio not in ("accept", "refuse"):
+            raise ValueError("batch_audio must be accept or refuse, got %r" % (batch_audio,))
+        self.batch_audio = batch_audio
+        # The 24 h rule covers stored clips, upload staging and retained raw batch frames (a
+        # legacy batch item may carry wav_b64). Swept once here, before any request is served,
+        # and then by start_background(); a stale or failing sweep refuses new clips.
+        self.retention = AG.AudioRetention(
+            pool_root=pool_root,
+            raw_trees=[os.path.join(self.raw_root, "clip_uploads"),
+                       os.path.join(self.raw_root, "raw")],
+            max_age_s=audio_max_age_s, interval_s=audio_sweep_interval_s,
+            audio_cap_bytes=audio_cap_bytes, clock=retention_clock)
+        try:
+            self.retention.sweep_now()
+        except Exception:
+            logger.exception("initial audio retention sweep failed; clip uploads refused")
         self.adapter_name = adapter_name
         self.adapter_version = adapter_version
         self.metrics = metrics or IO.IngestMetrics()
@@ -1807,7 +1961,8 @@ class BatchIngestAdapter:
                     pool_root: str = BATCH_POOL_ROOT,
                     adapter_name: str = BATCH_ADAPTER_NAME,
                     adapter_version: str = BATCH_ADAPTER_VERSION,
-                    metrics: Optional[IO.IngestMetrics] = None) -> "BatchIngestAdapter":
+                    metrics: Optional[IO.IngestMetrics] = None,
+                    **guards: Any) -> "BatchIngestAdapter":
         load_error = None
         creds = None
         try:
@@ -1820,7 +1975,40 @@ class BatchIngestAdapter:
         return cls(durable_store, creds, raw_root=raw_root, pool_root=pool_root,
                    adapter_name=adapter_name,
                    metrics=metrics,
-                   adapter_version=adapter_version, load_error=load_error)
+                   adapter_version=adapter_version, load_error=load_error, **guards)
+
+    def privacy_health(self) -> Dict[str, Any]:
+        return {"speech_check": self.promoter.speech_check_health(),
+                "audio_retention": self.retention.health(),
+                "counters": dict(self.promoter.counters),
+                "batch_audio": self.batch_audio}
+
+    def render_privacy_prometheus(self) -> bytes:
+        lines = ["# HELP hear_rx_privacy_total Clip privacy outcomes by kind.",
+                 "# TYPE hear_rx_privacy_total counter"]
+        for key, value in sorted(self.promoter.counters.items()):
+            lines.append('hear_rx_privacy_total{outcome="%s"} %d' % (key, value))
+        lines += ["# HELP hear_rx_audio_bytes Audio bytes on disk at the last retention sweep.",
+                  "# TYPE hear_rx_audio_bytes gauge",
+                  "hear_rx_audio_bytes %d" % self.retention.audio_bytes,
+                  "# HELP hear_rx_clip_gate_open 1 when new clip uploads are accepted.",
+                  "# TYPE hear_rx_clip_gate_open gauge",
+                  "hear_rx_clip_gate_open %d" % (0 if self._clip_gate_refusal() else 1)]
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def _clip_gate_refusal(self) -> Optional[ProblemDetailError]:
+        """Why a new clip must be refused right now, or None. Checked before any byte is kept."""
+        reason = self.retention.refusal()
+        if reason is not None:
+            return ProblemDetailError(status=503, code=reason,
+                                      detail="clip audio retention is not enforceable right now",
+                                      retryable=True, headers={"Retry-After": "60"})
+        error = self.promoter.speech_check_error()
+        if error is not None:
+            return ProblemDetailError(status=503, code="speech_check_unavailable",
+                                      detail="the speech check is not available",
+                                      retryable=True, headers={"Retry-After": "60"})
+        return None
 
     def ingest(self, *, path: str, raw: bytes, content_type: str, idempotency_key: str,
                authorization: Optional[str], content_encoding: Optional[str],
@@ -1913,6 +2101,18 @@ class BatchIngestAdapter:
                 code=reason,
                 detail=str(exc),
             )
+
+        if self.batch_audio == "refuse" and self.promoter.redact_audio_fields(frame) != frame:
+            # This receiver takes audio only through the clip upload route, where the speech
+            # check and the 24 h expiry sit in front of storage. The retained copy of this frame
+            # is deleted now and no refusal row is written: both would hold the audio.
+            try:
+                os.unlink(os.path.join(self.raw_root, frame_raw_ref))
+            except FileNotFoundError:
+                pass
+            self.promoter.counters["batch_refused_audio"] += 1
+            raise ProblemDetailError(status=422, code="audio_not_accepted",
+                                     detail="batch items may not carry audio; use the clip route")
 
         validated = IB.validate_batch(
             frame,
@@ -2016,6 +2216,13 @@ class BatchIngestAdapter:
         assert self.credential_store is not None
         return self.credential_store.authenticate(authorization)
 
+    def preauthenticate(self, authorization: Optional[str]) -> None:
+        """Check the bearer token from the headers alone, before any body byte is read, so an
+        unauthenticated client cannot make the receiver read, buffer or retain its body.
+        With no credential store the route's own handling answers (503)."""
+        if self.credential_store is not None:
+            self.credential_store.authenticate(authorization)
+
     def _authenticate_clip(self, authorization: Optional[str]) -> BatchCredential:
         cred = self._authenticate(authorization)
         if not cred.can_upload_clip:
@@ -2102,6 +2309,12 @@ class BatchIngestAdapter:
         if reason is not None:
             raise ProblemDetailError(status=422, code=reason, detail="clip init was refused")
         upload_id = str(body["upload_id"])
+        gate = self._clip_gate_refusal()
+        if gate is not None:
+            key = ("clip_refused_speech_check_unavailable" if gate.code == "speech_check_unavailable"
+                   else "clip_refused_audio_retention")
+            self.promoter.counters[key] += 1
+            raise gate
         if self.promoter._receipt_exists(upload_id):
             raise ProblemDetailError(status=409, code="clip_key_purged",
                                      detail="clip key was already purged")
@@ -2232,6 +2445,31 @@ class BatchIngestAdapter:
         )
         if reason is not None:
             raise ProblemDetailError(status=422, code=reason, detail="clip complete was refused")
+        try:
+            return self._clip_complete_assembled(root=root, meta=meta, body=body, cred=cred,
+                                                 store=store, upload_id=upload_id,
+                                                 request_id=request_id)
+        except ProblemDetailError:
+            # Every refusal past this point is terminal for the firmware (complete is one-shot),
+            # so the staged bytes have no further use.
+            self._discard_upload(root)
+            raise
+        except Exception as exc:
+            # Fail closed: whatever broke after the bytes were assembled, the audio does not stay
+            # on disk waiting for a retry that the firmware never sends (complete is one-shot).
+            self._discard_upload(root)
+            logger.exception("clip complete failed for %s; upload discarded", upload_id)
+            raise ProblemDetailError(status=503, code="clip_complete_failed",
+                                     detail="clip could not be scored; it was discarded",
+                                     retryable=False) from exc
+
+    def _discard_upload(self, root: str) -> None:
+        self.promoter.counters["clip_discarded_on_error"] += 1
+        shutil.rmtree(root, ignore_errors=True)
+
+    def _clip_complete_assembled(self, *, root: str, meta: Dict[str, Any], body: Mapping[str, Any],
+                                 cred: BatchCredential, store: "SqliteDurableRecordStore",
+                                 upload_id: str, request_id: str) -> tuple[int, str, Dict[str, str]]:
         assembled = os.path.join(root, "assembled.wav")
         tmp = f"{assembled}.{os.getpid()}.tmp"
         h = hashlib.sha256()
@@ -2274,9 +2512,9 @@ class BatchIngestAdapter:
         meta["pool_path"] = promotion.pool_path
         meta["reason"] = promotion.reason or ("duplicate" if duplicate else None)
         meta["updated_at"] = utc_now()
-        if meta["state"] in (CU.STATE_PROMOTED, CU.STATE_PURGED):
-            shutil.rmtree(root, ignore_errors=True)
-        else:
+        # The staged audio goes in every terminal state; a refused upload keeps only its meta.
+        shutil.rmtree(root, ignore_errors=True)
+        if meta["state"] not in (CU.STATE_PROMOTED, CU.STATE_PURGED):
             self._write_clip_meta(root, meta)
         return self._clip_response(meta, request_id=request_id)
 
@@ -2442,7 +2680,9 @@ class BatchIngestAdapter:
                        batch_id: Optional[str]) -> Optional[str]:
         if not site_id or not device_id or not batch_id:
             return None
-        return os.path.join(self.raw_root, "raw", site_id, device_id, batch_id)
+        # The same names _retain_batch_bytes writes under, so the same directory is found.
+        return os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                            _safe_component(device_id), _safe_component(batch_id))
 
     @staticmethod
     def _write_json(path: str, payload: Any) -> None:
@@ -2486,7 +2726,8 @@ class BatchIngestAdapter:
                         batch_id: Optional[str]) -> list[str]:
         if not site_id or not device_id or not batch_id:
             return []
-        root = os.path.join(self.raw_root, "raw", site_id, device_id)
+        root = os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                            _safe_component(device_id))
         if not os.path.isdir(root):
             return []
         matches: list[str] = []
@@ -2683,14 +2924,20 @@ class DurablePruneWorker:
 class ReceiverServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 16
+    _BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\n"
+             b"Connection: close\r\n\r\n")
 
     def __init__(self, server_address, handler_cls, store: HeartbeatReceiverStore,
                  durable_replay_interval_s: float = 0.0,
                  durable_replay_limit: int = DURABLE_REPLAY_LIMIT,
                  durable_prune_interval_s: float = 0.0,
-                 durable_retention_days: int = DURABLE_RETENTION_DAYS):
+                 durable_retention_days: int = DURABLE_RETENTION_DAYS,
+                 max_handlers: Optional[int] = None):
         super().__init__(server_address, handler_cls)
         self.store = store
+        # At most max_handlers connections are served at once (one thread each); the next one
+        # gets 503 and is closed instead of another thread. None keeps the old unbounded server.
+        self._slots = None if max_handlers is None else threading.BoundedSemaphore(max_handlers)
         self._replay_worker = DurableReplayWorker(
             store, durable_replay_interval_s, durable_replay_limit, name="hear-heartbeat-replay")
         self._prune_worker = DurablePruneWorker(
@@ -2699,6 +2946,29 @@ class ReceiverServer(ThreadingHTTPServer):
     @property
     def _replay_thread(self) -> Optional[threading.Thread]:
         return self._replay_worker.thread
+
+    def process_request(self, request, client_address):
+        if self._slots is None:
+            return super().process_request(request, client_address)
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(self._BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return None
+        try:
+            return super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self._slots is not None:
+                self._slots.release()
 
     def server_close(self) -> None:
         self._replay_worker.stop()
@@ -2814,11 +3084,29 @@ def _json_bytes(value: Any) -> bytes:
                       allow_nan=False).encode("utf-8")
 
 
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _safe_component(value: str) -> str:
+    """One path component that cannot leave its directory: the value itself when it is plain
+    (no separator, no leading dot, no `..`), otherwise a digest of it. Every name here comes
+    from a header, a credential or a request body."""
+    if _SAFE_COMPONENT.fullmatch(value) and ".." not in value:
+        return value
+    return "h-" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
 def _retain_batch_bytes(root: str, site_id: str, device_id: str, batch_id: str,
                         raw: bytes, *, suffix: str) -> str:
     digest = hashlib.sha256(raw).hexdigest()
-    rel = os.path.join("raw", site_id, device_id, batch_id, f"{digest}-{suffix}")
+    rel = os.path.join("raw", _safe_component(site_id), _safe_component(device_id),
+                       _safe_component(batch_id), _safe_component(f"{digest}-{suffix}"))
     full = os.path.join(root, rel)
+    # The raw tree is what the 24 h sweep covers: nothing may be written outside it.
+    base = os.path.realpath(os.path.join(root, "raw"))
+    if os.path.commonpath([base, os.path.realpath(full)]) != base:
+        raise ValueError("raw retention path escapes %s" % base)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     if os.path.exists(full):
         return rel.replace(os.sep, "/")
@@ -3127,7 +3415,8 @@ def make_handler(store: HeartbeatReceiverStore,
                  batch_adapter: Optional[BatchIngestAdapter] = None,
                  before_batch_response: Optional[
                      Callable[[int, str, Dict[str, str], str], None]
-                 ] = None) -> type[BaseHTTPRequestHandler]:
+                 ] = None,
+                 legacy_routes: bool = True) -> type[BaseHTTPRequestHandler]:
     ingest_metrics = ingest_metrics or IO.IngestMetrics()
 
     class ReceiverHandler(BaseHTTPRequestHandler):
@@ -3160,19 +3449,25 @@ def make_handler(store: HeartbeatReceiverStore,
                     self.send_problem(exc, request_id)
                 return
             if path == "/metrics":
-                self.send_prometheus(ingest_metrics.render_prometheus())
+                body = ingest_metrics.render_prometheus()
+                if batch_adapter is not None:
+                    body += batch_adapter.render_privacy_prometheus()
+                self.send_prometheus(body)
                 return
             if path != "/healthz":
                 self.send_error(404)
                 return
             snapshot = store.health_snapshot()
-            self.send_json({
+            health = {
                 "status": "ok",
                 "service": "hear-heartbeat-receiver",
                 "redis_target": snapshot["redis_target"],
                 "durable_store": snapshot["durable_store"],
                 "refusals": snapshot["refusals"],
-            })
+            }
+            if batch_adapter is not None:
+                health["privacy"] = batch_adapter.privacy_health()
+            self.send_json(health)
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
@@ -3189,6 +3484,7 @@ def make_handler(store: HeartbeatReceiverStore,
                             retryable=True,
                             headers={"Retry-After": "5"},
                         )
+                    self.preauthenticate()
                     self.require_idempotency_key()
                     if clip_complete:
                         result = batch_adapter.clip_complete(
@@ -3227,6 +3523,7 @@ def make_handler(store: HeartbeatReceiverStore,
                             retryable=True,
                             headers={"Retry-After": "5"},
                         )
+                    self.preauthenticate()
                     status, body, headers = batch_adapter.ingest(
                         path=path,
                         raw=self.read_raw_body(IB.MAX_BATCH_BYTES),
@@ -3266,7 +3563,7 @@ def make_handler(store: HeartbeatReceiverStore,
                 "/api/hear/heartbeat": (validate_heartbeat_payload, store.write_heartbeat),
                 "/api/hear/event": (validate_event_payload, store.write_event),
             }
-            route = routes.get(path)
+            route = routes.get(path) if legacy_routes else None
             if route is None:
                 self.send_error(404)
                 return
@@ -3315,6 +3612,7 @@ def make_handler(store: HeartbeatReceiverStore,
                 # init/complete. Requiring one here rejected every spec-conformant firmware chunk
                 # with 400 idempotency_key_missing (real hardware hit this; the test suite's
                 # shared request helper always sent one, so it never caught it here).
+                self.preauthenticate()
                 self.send_adapter_response(batch_adapter.clip_chunk(
                     upload_id=chunk.group(1),
                     chunk_index=int(chunk.group(2)),
@@ -3379,6 +3677,14 @@ def make_handler(store: HeartbeatReceiverStore,
             except json.JSONDecodeError as exc:
                 raise RequestError("malformed JSON") from exc
 
+        def preauthenticate(self) -> None:
+            assert batch_adapter is not None
+            try:
+                batch_adapter.preauthenticate(self.headers.get("Authorization"))
+            except ProblemDetailError:
+                self.close_connection = True  # the body was never read: do not reuse the stream
+                raise
+
         def read_raw_body(self, max_body_bytes: int) -> bytes:
             raw_len = self.headers.get("Content-Length")
             if raw_len is None or self.headers.get("Transfer-Encoding"):
@@ -3389,6 +3695,11 @@ def make_handler(store: HeartbeatReceiverStore,
                 raise RequestError("invalid Content-Length") from exc
             if length < 0:
                 raise RequestError("invalid Content-Length")
+            if length > max_body_bytes:
+                # Refused from the header: an oversized body is never read into memory.
+                self.close_connection = True
+                raise RequestError(
+                    f"payload too large ({length} > {max_body_bytes} bytes)", status=413)
             try:
                 raw = self.rfile.read(length)
             except (TimeoutError, socket.timeout) as exc:
@@ -3422,8 +3733,10 @@ def make_handler(store: HeartbeatReceiverStore,
             return value.strip()
 
         def request_id(self) -> str:
+            # Echoed in headers and bodies and used in a storage path: only a plain token is
+            # taken from the client, anything else gets a server id.
             got = self.headers.get("X-Request-ID")
-            if isinstance(got, str) and got.strip():
+            if isinstance(got, str) and _REQUEST_ID.fullmatch(got.strip()):
                 return got.strip()
             return "req_" + uuid.uuid4().hex
 
@@ -3481,7 +3794,11 @@ def make_handler(store: HeartbeatReceiverStore,
 
 
 def make_redis_client(redis_host: str = REDIS_HOST, redis_port: int = REDIS_PORT,
-                      redis_pass: Optional[str] = REDIS_PASS) -> redis.Redis:
+                      redis_pass: Optional[str] = REDIS_PASS) -> "redis.Redis":
+    # Imported here, not at module load: a receiver run with --cache none (box2: clip and batch
+    # routes only) has no Redis and no redis package.
+    import redis
+
     return redis.Redis(
         host=redis_host,
         port=redis_port,
@@ -3505,7 +3822,13 @@ def create_server(bind: str, port: int, store: HeartbeatReceiverStore,
                   durable_replay_interval_s: float = 0.0,
                   durable_replay_limit: int = DURABLE_REPLAY_LIMIT,
                   durable_prune_interval_s: float = 0.0,
-                  durable_retention_days: int = DURABLE_RETENTION_DAYS) -> ReceiverServer:
+                  durable_retention_days: int = DURABLE_RETENTION_DAYS,
+                  legacy_routes: bool = True,
+                  loopback_only: bool = False,
+                  max_handlers: Optional[int] = None) -> ReceiverServer:
+    if loopback_only and not _is_loopback(bind):
+        raise ValueError("--loopback-only: refusing to bind %r; only the tunnel may reach this "
+                         "receiver" % (bind,))
     if ingest_metrics is None and batch_adapter is not None:
         ingest_metrics = batch_adapter.metrics
     elif ingest_metrics is not None and batch_adapter is not None:
@@ -3515,13 +3838,36 @@ def create_server(bind: str, port: int, store: HeartbeatReceiverStore,
         make_handler(store, max_body_bytes=max_body_bytes,
                      auth_token=auth_token, socket_timeout_s=socket_timeout_s,
                      ingest_metrics=ingest_metrics, batch_adapter=batch_adapter,
-                     before_batch_response=before_batch_response),
+                     before_batch_response=before_batch_response,
+                     legacy_routes=legacy_routes),
         store,
         durable_replay_interval_s=durable_replay_interval_s,
         durable_replay_limit=durable_replay_limit,
         durable_prune_interval_s=durable_prune_interval_s,
         durable_retention_days=durable_retention_days,
+        max_handlers=max_handlers,
     )
+
+
+def _is_loopback(bind: str) -> bool:
+    import ipaddress
+    try:
+        return ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        return bind == "localhost"
+
+
+class _NoCacheClient:
+    """The Redis client of a receiver run with --cache none. The legacy heartbeat/event routes
+    are off in that mode, so nothing should reach it; if something does, it fails loudly."""
+
+    def register_script(self, _script: str) -> Callable[..., Any]:
+        def _refuse(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("receiver runs with --cache none: no Redis")
+        return _refuse
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError("receiver runs with --cache none: no Redis (%s)" % name)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -3539,26 +3885,67 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--socket-timeout-s", type=float, default=SOCKET_TIMEOUT_S)
     ap.add_argument("--batch-credentials-file", default=BATCH_CREDENTIALS_FILE)
     ap.add_argument("--batch-raw-dir", default=BATCH_RAW_DIR)
+    ap.add_argument("--pool-root", default=BATCH_POOL_ROOT,
+                    help="clip pool root (clean clips under <pool-root>/clips)")
+    ap.add_argument("--cache", choices=("redis", "none"),
+                    default=os.environ.get("HEAR_CACHE", "redis"),
+                    help="none: no Redis; the legacy /api/hear/* routes answer 404")
+    ap.add_argument("--vad-engine", choices=("auto", "silero", "band_energy"), default=VAD_ENGINE,
+                    help="speech check gating clip storage; silero refuses clips while the "
+                         "model cannot load")
+    ap.add_argument("--audio-max-age-s", type=float,
+                    default=float(os.environ.get("HEAR_AUDIO_MAX_AGE_S", AG.DEFAULT_MAX_AGE_S)),
+                    help="delete clip audio older than this; max age + sweep interval at most 86400")
+    ap.add_argument("--audio-sweep-interval-s", type=float,
+                    default=float(os.environ.get("HEAR_AUDIO_SWEEP_INTERVAL_S",
+                                                 AG.DEFAULT_INTERVAL_S)))
+    ap.add_argument("--audio-cap-bytes", type=int,
+                    default=int(os.environ.get("HEAR_AUDIO_CAP_BYTES", "0")) or None,
+                    help="refuse new clips while stored audio is at or above this")
+    ap.add_argument("--batch-audio", choices=("accept", "refuse"),
+                    default=os.environ.get("HEAR_BATCH_AUDIO", "accept"))
+    ap.add_argument("--max-rss-mb", type=int,
+                    default=int(os.environ.get("HEAR_MAX_RSS_MB", "0")),
+                    help="exit (status 75) once peak RSS passes this; 0 = off")
+    ap.add_argument("--loopback-only", action="store_true",
+                    default=os.environ.get("HEAR_LOOPBACK_ONLY", "") == "1")
+    ap.add_argument("--max-handlers", type=int,
+                    default=int(os.environ.get("HEAR_MAX_HANDLERS", "0")),
+                    help="serve at most this many connections at once (503 beyond); 0: unbounded")
     add_durable_store_args(ap)
     return ap.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
-    auth_token = _configured_auth_token(args.auth_token)
-    target = f"{args.redis_host}:{args.redis_port}"
+    legacy_routes = args.cache == "redis"
+    # The legacy routes are the only users of the shared X-Hear-Token; with them off it is unused.
+    auth_token = _configured_auth_token(args.auth_token) if legacy_routes else None
+    target = f"{args.redis_host}:{args.redis_port}" if legacy_routes else "none"
+    if args.max_rss_mb:
+        AG.RssWatchdog(args.max_rss_mb).start()
     store = HeartbeatReceiverStore(
-        make_redis_client(args.redis_host, args.redis_port, args.redis_pass),
+        make_redis_client(args.redis_host, args.redis_port, args.redis_pass)
+        if legacy_routes else _NoCacheClient(),
         heartbeat_ttl_s=args.heartbeat_ttl,
         event_stream_key=args.event_stream_key,
         event_stream_maxlen=args.event_stream_maxlen,
         redis_target=target,
         durable_store=make_durable_store(args.durable_store, args.durable_db),
     )
-    replay = store.replay_pending(limit=args.durable_replay_limit)
+    replay = (store.replay_pending(limit=args.durable_replay_limit) if legacy_routes
+              else {"attempted": 0, "failed": 0})
     batch_adapter = BatchIngestAdapter.from_config(
         store.durable_store, args.batch_credentials_file, raw_root=args.batch_raw_dir,
-        adapter_version=BATCH_ADAPTER_VERSION)
+        pool_root=args.pool_root, adapter_version=BATCH_ADAPTER_VERSION,
+        vad_engine=args.vad_engine, audio_max_age_s=args.audio_max_age_s,
+        audio_sweep_interval_s=args.audio_sweep_interval_s,
+        audio_cap_bytes=args.audio_cap_bytes, batch_audio=args.batch_audio)
+    batch_adapter.retention.start()
+    speech_error = batch_adapter.promoter.speech_check_error()
+    print("[hear-heartbeat] speech check engine=%s %s"
+          % (args.vad_engine, "ready" if speech_error is None
+             else "UNAVAILABLE, clip uploads refused: " + speech_error))
     try:
         promoted = batch_adapter.promote_pending(limit=256)
         if promoted["attempted"]:
@@ -3584,6 +3971,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         durable_replay_limit=args.durable_replay_limit,
         durable_prune_interval_s=args.durable_prune_interval_s,
         durable_retention_days=args.durable_retention_days,
+        legacy_routes=legacy_routes,
+        loopback_only=args.loopback_only,
+        max_handlers=args.max_handlers or None,
     )
     try:
         server.serve_forever()

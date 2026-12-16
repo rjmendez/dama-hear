@@ -49,7 +49,7 @@ spec:
         # whatever code it started with, indefinitely. Kept in sync by
         # deploy/k8s/gen_configmap.py (DEPLOYMENT_CHECKSUM_TARGETS) whenever the bundle
         # is regenerated; see tests/test_configmap_sync.py for the guard.
-        checksum/hear-mqtt-bridge-code: 'd09f0b3c29502854c1f3569b724d4f4ba4f1a2b82e87ef74892aae4b9351441e'
+        checksum/hear-mqtt-bridge-code: 'b1f5283a249c1ba1b4856c007b77b44c39768e81ad3fed76ff4635577d143423'
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -106,6 +106,7 @@ spec:
             - { name: code, mountPath: /app/hear/ingest/batch.py, subPath: hear_ingest_batch.py }
             - { name: code, mountPath: /app/hear/ingest/observability.py, subPath: hear_ingest_observability.py }
             - { name: code, mountPath: /app/hear/ingest/clipupload.py, subPath: hear_ingest_clipupload.py }
+            - { name: code, mountPath: /app/hear/ingest/audio_guard.py, subPath: hear_ingest_audio_guard.py }
             - { name: code, mountPath: /app/tools/hear_heartbeat_receiver.py, subPath: tools_hear_heartbeat_receiver.py }
             - { name: code, mountPath: /app/tools/hear_mqtt_bridge.py, subPath: tools_hear_mqtt_bridge.py }
             - { name: deps, mountPath: /deps }

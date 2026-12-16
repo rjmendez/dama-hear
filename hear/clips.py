@@ -29,7 +29,7 @@ import json
 import os
 import re
 import shutil
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 #: 3 drops `header_rate_suspect`: one clip geometry, and old clips roll off.
 CLIP_SCHEMA_VERSION = 3
@@ -433,6 +433,42 @@ def sweep_tmp(root: str, now: float, older_than_s: float = 900.0) -> Dict[str, A
 
 def audio_bytes(root: str) -> int:
     return sum(f["bytes"] for f in _audio_files(root))
+
+
+def expire(root: str, max_age_s: float, now: float,
+           extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, Any]:
+    """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
+
+    The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
+    Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
+    A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
+    instead of believing the tree is clean. `extra(path, mtime)` true also deletes (the
+    receiver's clock-step rule in hear.ingest.audio_guard).
+    """
+    out: Dict[str, Any] = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0}
+    out.update(sweep_tmp(root, now, older_than_s=max_age_s))
+    gone: List[str] = []
+    for f in _audio_files(root):
+        if now - f["mtime"] <= max_age_s and not (extra and extra(f["path"], f["mtime"])):
+            continue
+        try:
+            os.remove(f["path"])
+        except FileNotFoundError:
+            continue
+        except OSError:
+            out["failed"] += 1
+            continue
+        out["files_deleted"] += 1
+        out["bytes_deleted"] += f["bytes"]
+        gone.append(f["basename"])
+    rows = []
+    for row in rows_for_basenames(root, gone).values():
+        r = dict(row)
+        r["audio_expired_at"] = now
+        rows.append(r)
+    if rows:
+        append_index(root, rows)
+    return out
 
 
 def _day_order(day: str) -> tuple:
