@@ -1359,14 +1359,18 @@ def test_rows_past_the_max_age_go_with_their_children_and_younger_rows_stay(tmp_
                               include_unacknowledged=True)
     _event(store, "old", _ago(days=15))
     _event(store, "young", _ago(days=13))
+    _event(store, "fresh", _ago(minutes=1))
     _durable(store, "d-old", _ago(days=15))
-    _durable(store, "d-young", _ago(days=1))
+    _durable(store, "d-young", _ago(minutes=1))
     got = store.prune_retention(now=NOW)
     assert got == {"batch_events": 1, "batch_receipts": 0, "batch_refusals": 0,
                    "durable_records": 1}
-    assert _ids(store, "SELECT event_id FROM batch_events") == ["young"]
-    assert _ids(store, "SELECT event_id FROM batch_outbox") == ["young"]
-    assert _ids(store, "SELECT event_id FROM batch_promotions") == ["young"]
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == [
+        "young", "fresh"]
+    assert _ids(store, "SELECT event_id FROM batch_outbox ORDER BY event_id") == [
+        "fresh", "young"]
+    assert _ids(store, "SELECT event_id FROM batch_promotions ORDER BY event_id") == [
+        "fresh", "young"]
     assert _ids(store, "SELECT record_uid FROM durable_records") == ["d-young"]
     assert _ids(store, "SELECT record_uid FROM cache_attempts") == ["d-young"]
 
@@ -1433,7 +1437,61 @@ def test_receipts_and_refusals_are_bounded_too(tmp_path):
     assert _ids(store, "SELECT request_id FROM batch_refusals") == ["r-young"]
 
 
+def _sixty_day_ledger(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                              include_unacknowledged=True)
+    for n, days in enumerate((60, 30, 2)):
+        _event(store, "e%d" % n, _ago(days=days))
+    _event(store, "now", _ago(minutes=1))
+    return store
+
+
+def test_a_clock_stepped_forward_cannot_age_the_ledger_out(tmp_path):
+    store = _sixty_day_ledger(tmp_path)
+    got = store.prune_retention(now=NOW + timedelta(days=400))
+    # Ages are measured from the newest stored row, not from the jumped clock: the two rows
+    # past 14 d go, the 2-day-old and the 1-minute-old rows stay.
+    assert got["batch_events"] == 2
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == ["e2", "now"]
+
+
+def test_a_clock_behind_the_newest_row_skips_the_sweep(tmp_path):
+    store = _sixty_day_ledger(tmp_path)
+    got = store.prune_retention(now=NOW - timedelta(hours=1))
+    assert (got["batch_events"], got["skipped_batch_events"]) == (0, 1)
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [4]
+    assert store.prune_retention(now=NOW)["batch_events"] == 2
+
+
+def test_a_row_written_while_the_clock_was_slow_is_not_old(tmp_path):
+    store = _sixty_day_ledger(tmp_path)
+    # Written after the fresh row, stamped 30 days back by a slow clock since corrected.
+    _event(store, "slow", _ago(days=30))
+    got = store.prune_retention(now=NOW)
+    assert got["batch_events"] == 2
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY event_id") == [
+        "e2", "now", "slow"]
+
+
+def test_each_sweep_deletes_at_most_the_sweep_limit(tmp_path):
+    store = _ledger(tmp_path)
+    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
+                              include_unacknowledged=True, sweep_limit=2)
+    for n in range(5):
+        _event(store, "old%d" % n, _ago(days=20 + n))
+    _event(store, "now", _ago(minutes=1))
+    assert [store.prune_retention(now=NOW)["batch_events"] for _ in range(4)] == [2, 2, 1, 0]
+    assert _ids(store, "SELECT event_id FROM batch_events") == ["now"]
+
+
 @pytest.mark.parametrize("kw,why", [
+    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": float("nan")},
+     "retention floor must be a finite number"),
+    ({"max_age_s": float("inf"), "max_rows": 0, "floor_s": 3600},
+     "retention max age must be a finite number"),
+    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": 3600, "sweep_limit": 0},
+     "retention sweep limit must be at least 1"),
     ({"max_age_s": 3600 * 24, "max_rows": 0, "floor_s": 3600 * 72},
      "retention max age 86400 s is under the floor 259200 s"),
     ({"max_age_s": 86400, "max_rows": 0, "floor_s": 60}, "retention floor must be at least 3600 s"),
@@ -1449,7 +1507,8 @@ def test_a_sound_policy_is_taken(tmp_path):
     store.configure_retention(max_age_s=1209600, max_rows=500000, floor_s=259200,
                               include_unacknowledged=True)
     assert store.retention == {"max_age_s": 1209600.0, "max_rows": 500000,
-                               "floor_s": 259200.0, "include_unacknowledged": True}
+                               "floor_s": 259200.0, "include_unacknowledged": True,
+                               "sweep_limit": 5000}
 
 
 def test_rc_bounds_the_ledger_with_a_72h_floor():
