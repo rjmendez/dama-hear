@@ -236,11 +236,12 @@ def _adapter(tmp_path, **kw):
 
 
 @contextmanager
-def box2_server(adapter):
+def box2_server(adapter, **kw):
     store = HR.HeartbeatReceiverStore(HR._NoCacheClient(), redis_target="none",
                                       durable_store=adapter.durable_store)
     server = HR.create_server("127.0.0.1", 0, store, batch_adapter=adapter,
-                              socket_timeout_s=5.0, legacy_routes=False, loopback_only=True)
+                              socket_timeout_s=5.0, legacy_routes=False, loopback_only=True,
+                              **kw)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -417,10 +418,14 @@ def test_expiry_deletes_audio_older_than_24h_and_keeps_younger(tmp_path):
 
 
 def test_expiry_longer_than_24h_is_refused_as_configuration():
-    with pytest.raises(ValueError, match=r"audio max age must be in \(0, 86400\] seconds"):
-        AG.AudioRetention(pool_root="/nonexistent", raw_trees=[], max_age_s=86401)
-    assert AG.AudioRetention(pool_root="/nonexistent", raw_trees=[],
-                             max_age_s=86400).max_age_s == 86400.0
+    # A file lives up to one sweep interval past max age, so the two together are the ceiling.
+    with pytest.raises(ValueError, match=r"audio max age \+ sweep interval must be in "
+                                         r"\(0, 86400\] seconds, got 86101.0 \+ 300.0"):
+        AG.AudioRetention(pool_root="/nonexistent", raw_trees=[], max_age_s=86101,
+                          interval_s=300)
+    assert AG.AudioRetention(pool_root="/nonexistent", raw_trees=[], max_age_s=86100,
+                             interval_s=300).max_age_s == 86100.0
+    assert AG.AudioRetention(pool_root="/nonexistent", raw_trees=[]).max_age_s == 86100.0
 
 
 def test_init_is_refused_once_the_sweep_is_stale(tmp_path, clipfw):
@@ -547,7 +552,7 @@ def test_legacy_redis_routes_are_off_with_cache_none(tmp_path):
                                             b"Connection: close\r\n\r\n")
     assert status == 404
     assert (health_status, health["redis_target"]) == (200, "none")
-    assert health["privacy"]["audio_retention"]["max_age_s"] == 86400.0
+    assert health["privacy"]["audio_retention"]["max_age_s"] == 86100.0
 
 
 def test_loopback_only_refuses_a_public_bind(tmp_path):
@@ -656,7 +661,8 @@ def test_rc_starts_the_receiver_fail_closed_on_loopback():
     assert (args.cache, args.loopback_only, args.bind, args.port) == ("none", True, "127.0.0.1",
                                                                        5051)
     assert (args.vad_engine, args.batch_audio) == ("silero", "refuse")
-    assert (args.audio_max_age_s, args.audio_sweep_interval_s) == (86400.0, 300.0)
+    assert (args.audio_max_age_s, args.audio_sweep_interval_s) == (86100.0, 300.0)
+    assert (args.max_handlers, args.socket_timeout_s) == (16, 30.0)
     assert (args.audio_cap_bytes, args.max_rss_mb) == (268435456, 400)
     assert (args.durable_store, args.durable_replay_interval_s) == ("sqlite", 0.0)
 
@@ -666,3 +672,371 @@ def test_rc_services_are_disabled_by_default():
         assert ": ${%s_enable:=NO}" % name in (BOX2 / name).read_text(encoding="utf-8")
     # twin: the receiver's own parser default is the permissive k8s one, so the rc flags matter
     assert (HR.parse_args([]).vad_engine, HR.parse_args([]).loopback_only) == ("auto", False)
+
+
+# --------------------------------------------------------------- review round 1 (#297)
+
+def _send_headers(addr, raw: bytes, *, timeout=10.0) -> tuple[int, dict, dict, float]:
+    """Send `raw`, read to EOF; (status, headers, json body or {}, seconds until EOF)."""
+    import time as _t
+    t0 = _t.monotonic()
+    with socket.create_connection(addr, timeout=timeout) as sock:
+        sock.sendall(raw)
+        chunks = []
+        while True:
+            got = sock.recv(65536)
+            if not got:
+                break
+            chunks.append(got)
+    took = _t.monotonic() - t0
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])}
+    parsed = json.loads(body) if "json" in headers.get("content-type", "") and body else {}
+    return int(lines[0][9:12]), headers, parsed, took
+
+
+def _batch_head(addr, length: int, *, token=TOKEN, extra="") -> bytes:
+    return ("POST /v1/ingest/batches HTTP/1.1\r\nHost: %s:%u\r\n"
+            "Content-Type: application/vnd.dama.ingest-batch.v1+json\r\nConnection: close\r\n"
+            "Authorization: Bearer %s\r\nIdempotency-Key: nyquist.rv.1\r\n%s"
+            "Content-Length: %u\r\n\r\n" % (addr[0], addr[1], token, extra, length)).encode()
+
+
+def _all_files(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)).replace(os.sep, "/")
+                  for p in root.rglob("*") if p.is_file() or p.is_symlink())
+
+
+def test_a_traversing_request_id_is_replaced_and_the_frame_stays_in_the_swept_tree(tmp_path):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    body = b'{"x":1}'
+    with box2_server(adapter) as addr:
+        status, headers, _, _ = _send_headers(addr, _batch_head(
+            addr, len(body), extra="Content-Encoding: gzip\r\n"
+                                   "X-Request-ID: x/../../../../escaped\r\n") + body)
+        plain = _send_headers(addr, _batch_head(addr, len(body), extra="X-Request-ID: rq-77\r\n")
+                              + body)
+    assert status == 415
+    assert headers["x-request-id"].startswith("req_") and len(headers["x-request-id"]) == 36
+    outside = [f for f in _all_files(tmp_path)
+               if not f.startswith("raw/raw/") and f not in ("rx.sqlite3", "credentials.json")
+               and not f.startswith("rx.sqlite3-")]
+    assert outside == []
+    assert plain[1]["x-request-id"] == "rq-77"                        # twin: a plain id is kept
+
+
+@pytest.mark.parametrize("batch_id,component", [
+    ("../../../escaped", "h-" + hashlib.sha256(b"../../../escaped").hexdigest()[:32]),
+    ("nyquist-0011223344556677-7", "nyquist-0011223344556677-7"),          # twin: plain kept
+])
+def test_raw_retention_names_cannot_leave_the_raw_tree(tmp_path, batch_id, component):
+    rel = HR._retain_batch_bytes(str(tmp_path), SITE, NODE, batch_id, b"abc", suffix="json")
+    assert rel == "raw/%s/%s/%s/%s-json" % (SITE, NODE, component,
+                                            hashlib.sha256(b"abc").hexdigest())
+    assert (tmp_path / rel).read_bytes() == b"abc"
+
+
+def test_raw_retention_refuses_a_path_that_resolves_outside_the_raw_tree(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "root" / "raw").mkdir(parents=True)
+    os.symlink(outside, tmp_path / "root" / "raw" / SITE)
+    with pytest.raises(ValueError, match=r"raw retention path escapes .*root[/\\\\]raw"):
+        HR._retain_batch_bytes(str(tmp_path / "root"), SITE, NODE, "b-1", b"abc",
+                               suffix="json")
+    assert _all_files(outside) == []
+    # twin: another site, no symlink, is written
+    assert HR._retain_batch_bytes(str(tmp_path / "root"), "site-2", NODE, "b-1", b"abc",
+                                  suffix="json").startswith("raw/site-2/")
+
+
+def _clip_envelope(wav: bytes, sample: int = 7) -> dict:
+    return {"kind": "clip", "device_id": NODE, "observed_at": None, "clock": {"valid": False},
+            "payload": {"clip": "/clips/%s-%s-%010d.wav" % (NODE, BOOT, sample),
+                        "wav_b64": base64.b64encode(wav).decode("ascii")}}
+
+
+def _anti_phase_stereo_speech() -> bytes:
+    import numpy as np
+    s = SIG.speech_like_48k(seconds=2.5)
+    inter = np.empty(s.size * 2, dtype=float)
+    inter[0::2], inter[1::2] = s, -s                      # channel mean is exactly zero
+    return SIG.wav_bytes(inter, fs=48000, channels=2)
+
+
+def _speech_after_the_data_chunk() -> bytes:
+    noise = _noise_clip()
+    return noise + SIG.wav_bytes(SIG.speech_like_48k(seconds=2.0), fs=48000)[44:]
+
+
+@pytest.mark.parametrize("wav,why", [
+    (_anti_phase_stereo_speech, "channels is 2"),
+    (_speech_after_the_data_chunk, "riff_len is 480036"),
+])
+def test_audio_the_speech_check_would_not_hear_is_never_stored(tmp_path, caplog, wav, why):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    envelope = _clip_envelope(wav())
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, envelope), envelope)
+    assert (got.state, got.reason) == ("purged", "clip_not_canonical_wav")
+    assert CL.audio_bytes(str(tmp_path / "pool")) == 0
+    assert adapter.promoter.counters["clip_refused_not_canonical"] == 1
+    assert why in caplog.text
+
+
+def test_the_firmwares_measured_header_rate_is_scored_and_stored_byte_for_byte(tmp_path):
+    import struct
+    wav = bytearray(_noise_clip())
+    wav[24:32] = struct.pack("<II", 48001, 96002)        # lrint(16000.4 * 3), as the node writes
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    envelope = _clip_envelope(bytes(wav))
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, envelope), envelope)
+    assert got.state == "promoted"
+    assert (tmp_path / "pool" / got.pool_path).read_bytes() == bytes(wav)
+    assert adapter.promoter.counters["clip_refused_not_canonical"] == 0
+
+
+@pytest.mark.parametrize("subtree", ["raw", "clip_uploads"])
+def test_the_adapter_sweeps_every_tree_that_can_hold_audio(tmp_path, subtree):
+    now = 1_800_000_000.0
+    aged = tmp_path / "raw" / subtree / SITE / NODE / "b-1" / "frame.json"
+    young = aged.with_name("young.json")
+    for f in (aged, young):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    os.utime(aged, (now - 86101, now - 86101))
+    os.utime(young, (now - 60, now - 60))
+    _adapter(tmp_path, vad=PP.BandEnergyVAD(), retention_clock=lambda: now)
+    assert (aged.exists(), young.exists()) == (False, True)
+
+
+def test_a_stuck_wall_clock_cannot_extend_audio_life(tmp_path):
+    # A wall clock stepped back by more than a minute is the future-mtime case below; one that
+    # stops or crawls is caught here, by the monotonic age since the sweep first saw the file.
+    wall, mono = [1_800_000_000.0], [5_000.0]
+    f = tmp_path / "raw" / "raw" / "a.json"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"x")
+    os.utime(f, (wall[0], wall[0]))
+    guard = AG.AudioRetention(pool_root=str(tmp_path / "pool"),
+                              raw_trees=[str(tmp_path / "raw" / "raw")],
+                              max_age_s=3600, interval_s=300,
+                              clock=lambda: wall[0], mono=lambda: mono[0])
+    guard.sweep_now()                                     # first seen at mono 5000
+    mono[0] += 3600                                       # an hour passes; the wall clock does not
+    guard.sweep_now()
+    assert f.exists()                                     # twin: exactly max age, kept
+    mono[0] += 1
+    guard.sweep_now()
+    assert not f.exists()
+
+
+def test_a_future_mtime_is_expired_at_once(tmp_path):
+    now = 1_800_000_000.0
+    f = tmp_path / "raw" / "raw" / "a.json"
+    twin = f.with_name("b.json")
+    f.parent.mkdir(parents=True)
+    for p, t in ((f, now + 61), (twin, now + 59)):
+        p.write_bytes(b"x")
+        os.utime(p, (t, t))
+    guard = AG.AudioRetention(pool_root=str(tmp_path / "pool"),
+                              raw_trees=[str(tmp_path / "raw" / "raw")], clock=lambda: now)
+    guard.sweep_now()
+    assert (f.exists(), twin.exists()) == (False, True)
+
+
+def test_sweep_staleness_ignores_a_wall_clock_jump(tmp_path):
+    wall, mono = [1_800_000_000.0], [5_000.0]
+    guard = AG.AudioRetention(pool_root=str(tmp_path / "pool"), raw_trees=[],
+                              clock=lambda: wall[0], mono=lambda: mono[0])
+    guard.sweep_now()
+    wall[0] -= 10_000
+    assert guard.refusal() is None
+    mono[0] += 601
+    assert guard.refusal() == "audio_retention_unavailable"
+
+
+def test_a_failure_after_assembly_discards_the_staged_upload(tmp_path, clipfw, monkeypatch):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    calls = []
+
+    def broken(store, event_id, envelope):
+        calls.append(event_id)
+        raise RuntimeError("disk vanished")
+    monkeypatch.setattr(adapter.promoter, "ensure", broken)
+    clip = FwClip(clipfw, 240479163, _noise_clip())
+    with box2_server(adapter) as addr:
+        assert clip.init(addr)[0] == 201
+        status, body = clip.chunks_and_complete(addr)
+    assert (status, body["code"], len(calls)) == (503, "clip_complete_failed", 1)
+    assert _files(tmp_path / "raw" / "clip_uploads") == []
+    assert adapter.promoter.counters["clip_discarded_on_error"] == 1
+
+
+def test_an_unauthenticated_body_is_never_read(tmp_path, spoolfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        # headers promise 4000 B that never come: refused from the headers, at once
+        status, _, body, took = _send_headers(addr, _batch_head(addr, 4000, token="wrong"))
+        good = _post_batch(addr, b'{"x":1}', "nyquist.rv.2", spoolfw)
+    assert (status, body["code"]) == (401, "credential_missing")
+    assert took < 2.0
+    assert (good[0], good[1]["code"]) == (400, "batch_schema_version_invalid")  # twin: read
+
+
+def test_an_oversized_body_is_refused_from_its_header(tmp_path, clipfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    head = ("POST /v1/ingest/clips HTTP/1.1\r\nHost: x\r\nContent-Type: %s\r\n"
+            "Connection: close\r\nAuthorization: Bearer %s\r\nIdempotency-Key: k-1\r\n"
+            "Content-Length: %%u\r\n\r\n" % (clipfw.w_str(1).decode(), TOKEN))
+    with box2_server(adapter) as addr:
+        status, _, body, took = _send_headers(addr, (head % 100000).encode())
+        small = _send_headers(addr, (head % 2).encode() + b"{}")
+    assert (status, body["code"]) == (413, "payload_too_large")
+    assert took < 2.0
+    assert small[0] == 422                               # twin: within the cap, read and parsed
+
+
+@pytest.mark.parametrize("max_handlers,want", [(1, 503), (2, 200)])
+def test_connections_beyond_max_handlers_get_503(tmp_path, max_handlers, want):
+    import time as _t
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter, max_handlers=max_handlers) as addr:
+        idle = socket.create_connection(addr, timeout=10)   # holds one handler, sends nothing
+        try:
+            _t.sleep(0.3)
+            status = _send_headers(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n"
+                                         b"Connection: close\r\n\r\n")[0]
+        finally:
+            idle.close()
+    assert status == want
+
+
+# --------------------------------------------------------------- the rc and rollback scripts
+
+def _stub(bin_dir: Path, name: str, body: str) -> None:
+    p = bin_dir / name
+    p.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+    p.chmod(0o755)
+
+
+def _run_rc(tmp_path, *, uid: str, snapshots: str = "", autosnap: str = "false"):
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no sh on PATH")
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    state = tmp_path / "state"
+    _stub(bin_dir, "id", 'echo %s' % uid)
+    _stub(bin_dir, "zfs", 'case "$*" in\n'
+          ' "get -H -o value quota "*) echo 2G ;;\n'
+          ' "get -H -o value mountpoint "*) echo "%s" ;;\n'
+          ' "list -H -t snapshot "*) printf "%%s" "%s" ;;\n'
+          ' "get -H -o value com.sun:auto-snapshot "*) echo %s ;;\nesac' % (state, snapshots,
+                                                                             autosnap))
+    _stub(bin_dir, "sha256", "echo 0")
+    for name in ("install", "chown", "chmod", "ps"):
+        _stub(bin_dir, name, "exit 0")
+    _stub(bin_dir, "limits", 'echo "limits $*" >> "%s"' % calls)
+    rcsubr = tmp_path / "rc.subr"
+    rcsubr.write_text("load_rc_config() { :; }\nrun_rc_command() { hear_rx_start; }\n",
+                      encoding="utf-8", newline="\n")
+    script = tmp_path / "hear_rx"
+    script.write_text((BOX2 / "hear_rx").read_text(encoding="utf-8")
+                      .replace(". /etc/rc.subr", ". %s" % rcsubr), encoding="utf-8",
+                      newline="\n")
+    creds = tmp_path / "credentials.json"
+    creds.write_text("{}", encoding="utf-8")
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]),
+               hear_rx_state=str(state), hear_rx_credentials=str(creds),
+               hear_rx_run=str(tmp_path), hear_rx_log=str(tmp_path / "log" / "rx.log"))
+    got = subprocess.run([sh, str(script), "start"], capture_output=True, text=True, env=env,
+                         timeout=30)
+    return got.stdout, calls.read_text() if calls.exists() else ""
+
+
+def test_rc_refuses_to_start_the_receiver_as_root(tmp_path):
+    out, calls = _run_rc(tmp_path, uid="0")
+    assert (out.strip(), calls) == ("refused: hearrx is root", "")
+
+
+def test_rc_starts_the_receiver_as_an_unprivileged_user(tmp_path):
+    out, calls = _run_rc(tmp_path, uid="1005")
+    assert calls.startswith("limits -v 2560m daemon -f -H -r -R 5 -u hearrx -t hear_rx ")
+
+
+@pytest.mark.parametrize("snapshots,autosnap", [("zroot/hear_rx@daily", "false"),
+                                                ("", "-"), ("", "true")])
+def test_rc_refuses_a_dataset_with_snapshots_or_auto_snapshot(tmp_path, snapshots, autosnap):
+    out, calls = _run_rc(tmp_path, uid="1005", snapshots=snapshots, autosnap=autosnap)
+    assert (out.strip(), calls) == (
+        "refused: zroot/hear_rx has snapshots or auto-snapshot is not false", "")
+
+
+def _run_rollback(tmp_path, *, dataset_tag: str, gecos_prefix: str, marker: bool):
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no sh on PATH")
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    for name in ("service", "sysrc"):
+        _stub(bin_dir, name, "exit 0")
+    _stub(bin_dir, "id", "exit 0")
+    _stub(bin_dir, "zfs", 'case "$1" in\n list) exit 0 ;;\n get) echo "%s" ;;\n'
+          ' *) echo "zfs $*" >> "%s" ;;\nesac' % (dataset_tag, calls))
+    _stub(bin_dir, "pw", 'case "$1" in\n usershow) echo "$2:*:1005:1005::0:0:%s $2:/nonexistent:'
+          '/usr/sbin/nologin" ;;\n *) echo "pw $*" >> "%s" ;;\nesac' % (gecos_prefix, calls))
+    root = tmp_path / "root"
+    opt = root / "opt" / "hear-rx"
+    opt.mkdir(parents=True)
+    if marker:
+        (opt / ".dama-hear-rx-install").write_text("dama-hear-rx-install\n", encoding="utf-8")
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), HEAR_RX_ROOT=str(root))
+    got = subprocess.run([sh, str(BOX2 / "hear_rx_rollback.sh")], capture_output=True,
+                         text=True, env=env, timeout=30)
+    return got.stdout, (calls.read_text() if calls.exists() else ""), opt.exists()
+
+
+def test_rollback_keeps_what_the_install_did_not_create(tmp_path):
+    out, calls, opt_left = _run_rollback(tmp_path, dataset_tag="-", gecos_prefix="Someone",
+                                         marker=False)
+    assert (calls, opt_left) == ("", True)
+    assert out.strip().endswith("4 item(s) kept as not ours")
+
+
+def test_rollback_removes_what_the_install_created(tmp_path):
+    out, calls, opt_left = _run_rollback(tmp_path, dataset_tag="dama-hear-rx-install",
+                                         gecos_prefix="dama-hear-rx-install", marker=True)
+    assert (calls, opt_left) == ("zfs destroy -r zroot/hear_rx\npw userdel hearrx\n"
+                                 "pw userdel hearcf\n", False)
+    assert out.strip().endswith("0 item(s) kept as not ours")
+
+
+def test_a_rate_the_speech_check_does_not_read_is_never_stored(tmp_path, caplog):
+    import struct
+    wav = bytearray(_noise_clip())
+    wav[24:32] = struct.pack("<II", 44100, 88200)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    envelope = _clip_envelope(bytes(wav))
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, envelope), envelope)
+    assert (got.state, got.reason) == ("purged", "clip_not_canonical_wav")
+    assert "rate 44100 Hz is not a clip rate (48000, 16000)" in caplog.text
+
+
+@pytest.mark.parametrize("method,path,authed", [
+    ("POST", "/v1/ingest/clips", (422, "upload_schema_version_unsupported")),
+    ("PUT", "/v1/ingest/clips/%s/chunks/0" % ("a" * 32), (415, "unsupported_media_type")),
+    ("POST", "/v1/ingest/clips/%s/complete" % ("a" * 32), (404, "upload_not_found")),
+])
+def test_unauthenticated_clip_bodies_are_never_read(tmp_path, method, path, authed):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    head = ("%s %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            "Authorization: Bearer %%s\r\nIdempotency-Key: k-1\r\nContent-Length: 4000\r\n\r\n"
+            % (method, path))
+    with box2_server(adapter) as addr:
+        status, _, body, took = _send_headers(addr, (head % "wrong").encode())
+        good = _send_headers(addr, (head % TOKEN).encode() + b"{" + b" " * 3998 + b"}")
+    assert (status, body["code"]) == (401, "credential_missing")
+    assert took < 2.0
+    assert (good[0], good[2]["code"]) == authed          # twin: the right token gets read
+    assert _files(tmp_path / "raw") == []
