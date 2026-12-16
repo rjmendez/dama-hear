@@ -1,52 +1,103 @@
-# Security Review: Dama-Hear Endpoints, Firmware, and MQTT Transport
+# Security review: node HTTP surface, ingest and MQTT
 
-## Summary Table
+Reviewed 2026-12-16 against `main` at `7fe5d3f`. Every status below is from reading the source;
+**nothing was probed on a live node or server**, and a node runs whatever was last flashed to it,
+which may be older. Finding numbers 1-7 are kept from the first review because other documents cite
+them.
 
-| # | Severity | File | Lines | Vulnerability | Confidence |
-|---|----------|------|-------|---------------|------------|
-| 1 | 🔴 CRITICAL | firmware/hear_node/hear_node.ino | 3541-3580, 3829-3890 | Unauthenticated administrative & firmware upload endpoints (/update, /reboot, /format) | 10/10 |
-| 2 | 🟠 HIGH     | firmware/hear_node/hear_node.ino | 3540, 3571-3618 | Unauthenticated sensor telemetry & audio extraction (/detections, /audio, /sd, /status) | 10/10 |
-| 3 | 🟠 HIGH     | firmware/hear_node/hear_node.ino | 2463-2478 | Insecure TLS certificate verification disabled (`setInsecure()`) on push telemetry | 10/10 |
-| 4 | 🟠 HIGH     | tools/hear_mqtt_bridge.py | 39-47, 125-145 | Unauthenticated plaintext MQTT bridge connection and missing mTLS client verification | 10/10 |
-| 5 | 🟠 HIGH     | firmware/hear_node/hear_node.ino | 185, 3454-3463 | Hardcoded shared fallback AP credential (`damahear`) across fleet nodes | 9/10 |
-| 6 | 🟠 HIGH     | firmware/hear_node/secrets.h | 4-6 | Static credentials compiled into firmware artifacts | 10/10 |
-| 7 | 🟠 HIGH     | tools/hear_heartbeat_receiver.py | 214-274, 331-359 | Plaintext HTTP heartbeat ingestion with shared bearer token transmission | 9/10 |
+## Summary
 
----
+| # | Severity | Finding | Status |
+|---|----------|---------|--------|
+| 1 | CRITICAL | Unauthenticated `/update`, `/reboot`, `/format` | **Fixed**, residuals in 8, 9, 10 |
+| 2 | HIGH | Unauthenticated audio, detections, SD, status | **Open** (partly narrowed) |
+| 3 | HIGH | TLS verification disabled on push | **Fixed** (opt-in only) |
+| 4 | HIGH | Plaintext MQTT bridge | **Fixed in the manifest**; plaintext still accepted |
+| 5 | HIGH | Shared fallback-AP password | **Partly fixed**: the default is derivable |
+| 6 | HIGH | Static credentials compiled into firmware | **Fixed for releases**; NVS is plaintext |
+| 7 | HIGH | Plaintext heartbeat ingest, shared token | **Partly fixed** |
+| 8 | HIGH | OTA image signature is not checked on the node | **Open** |
+| 9 | MEDIUM | Tokenless `/update` on a node with no admin token | **Open** (deliberate recovery path) |
+| 10 | LOW | Admin token accepted in the query string | **Open** |
+| 11 | HIGH | One ingest credential for the fleet | **Open** |
 
-## Detailed Findings
+Line numbers are `firmware/hear_node/hear_node.ino` unless a file is named.
 
-### 1. 🔴 CRITICAL: Unauthenticated Administrative Endpoints (`/update`, `/reboot`, `/format`)
-- **Location:** `firmware/hear_node/hear_node.ino:3541-3580, 3829-3890, 4135-4158`
-- **Description:** Port 80 HTTP server accepts unauthenticated OTA firmware updates, remote reboot requests, and SD card format operations without cryptographic signature checks, challenge-response auth, or rate limits.
-- **Remediation:** Guard privileged endpoints behind compile-time debug flags, require mTLS/HMAC authorization, and enforce secure boot with cryptographic image signatures.
+## Findings
 
-### 2. 🟠 HIGH: Unauthenticated Audio, Detection, and SD Access
-- **Location:** `firmware/hear_node/hear_node.ino:3540, 3571-3618, 4158-4250`
-- **Description:** Sensitive acoustic sensor data, raw microphone audio recordings, GPS coordinates, and arbitrary SD card paths are readable over unauthenticated plaintext HTTP.
-- **Remediation:** Enforce authentication boundaries on data endpoints and restrict file access to allowlisted paths.
+### 1. Administrative endpoints: fixed
 
-### 3. 🟠 HIGH: Telemetry TLS Verification Disabled (`setInsecure()`)
-- **Location:** `firmware/hear_node/hear_node.ino:2463-2478`
-- **Description:** Ingest client explicitly calls `client.setInsecure()`, opening outbound telemetry and bearer tokens to MITM interception and spoofing.
-- **Remediation:** Embed private CA certificates with `setCACert()` and enforce mutual TLS (mTLS) with per-node client certificates.
+`/update`, `/reboot`, `/format`, `/pinsweep`, `/ppsv`, `/tplen`, `/gpspins`, `/gpsbaud` and
+`POST /gate` require the per-node admin token (`HEAR_REQUIRE_AUTH()`, `HEAR_REQUIRE_ADMIN_AUTH` 1
+at 1795-1800). With no token set they refuse every request, except `/update` (finding 9). The
+transport is plain HTTP, so the token is readable by anyone who can capture LAN traffic.
 
-### 4. 🟠 HIGH: Plaintext MQTT Transport Without mTLS
-- **Location:** `tools/hear_mqtt_bridge.py:39-47, 125-145`, `deploy/k8s/hear-mqtt-bridge.yaml:29, 49-51`
-- **Description:** Telemetry bridge connects to MQTT brokers over unencrypted plaintext ports without mutual TLS (mTLS) client verification, trusting untrusted `device_id` payloads.
-- **Remediation:** Enforce TLS port 8883 with mTLS (`tls_set` using dedicated client cert/key), validate CA chains, and enforce topic ACLs matched against device certificates.
+### 2. Read endpoints: open
 
-### 5. 🟠 HIGH: Shared Static Fallback AP Password
-- **Location:** `firmware/hear_node/hear_node.ino:185, 3454-3463`
-- **Description:** All nodes share `AP_PASS "damahear"` on Wi-Fi connection loss, granting local attackers direct access to administrative endpoints.
-- **Remediation:** Provision unique per-device fallback credentials during initial flashing.
+None of these asks for a token: `/`, `/status`, `/detections`, `/audio`, `/sd`, `/ls`, `/log`,
+`/dsp`, `/perf`, `/pins`, `/tp`, `/pps`, `/gpsraw`, `/i2c`, `/ota`, `GET /gate`.
 
-### 6. 🟠 HIGH: Hardcoded Ingest Credentials in Firmware
-- **Location:** `firmware/hear_node/secrets.h:4-6`
-- **Description:** Static fleet-wide push tokens are compiled directly into binary firmware images.
-- **Remediation:** Move credentials to encrypted NVS storage and provision unique per-device keys.
+- `/audio` (5961) returns recorded audio from the PSRAM ring. The node has no voice gate, so this
+  is the highest privacy exposure in the repo.
+- `/sd` is limited by `sd_path_allowed` (5125) to the node's own CSVs, `gate.cfg` and clips; those
+  clips are audio.
+- `/status` includes the node's measured position (`pos.lat`, `pos.lon`, 4385).
 
-### 7. 🟠 HIGH: Plaintext HTTP Heartbeat Receiver
-- **Location:** `tools/hear_heartbeat_receiver.py:214-274, 331-359`
-- **Description:** Ingest daemon serves on unencrypted HTTP and transmits bearer tokens in plaintext headers across the host network.
-- **Remediation:** Place ingestion behind TLS-terminating reverse proxy or direct HTTPS with mutual certificate validation.
+Remediation: require the token on every route that returns audio, files, logs or position, and
+keep an unauthenticated `/status` to what fleet tooling needs.
+
+### 3. Push TLS: fixed
+
+Push clients pin a root CA (`setCACert`, `firmware/hear_node/hear_push_ca.h`). `setInsecure()` is
+compiled only with `HEAR_PUSH_TLS_INSECURE`, an explicit opt-in.
+
+### 4. MQTT bridge: fixed in the manifest
+
+`tools/hear_mqtt_bridge.py` supports TLS and mTLS and rejects a payload `device_id` that differs
+from the topic's. `deploy/k8s/hear-mqtt-bridge.yaml` uses port 8883 with a client certificate.
+Residual: without `--ca-certs` the bridge only logs a warning and connects in plaintext. Broker
+ACLs and whether the plaintext listener is retired are outside this repository (not verified).
+
+### 5. Fallback AP password: partly fixed
+
+The shared literal is gone. An enrolled node uses its own password. An unenrolled one derives it
+from its factory MAC (`ap_password`, 267-278), and a softAP broadcasts a BSSID next to that MAC,
+so anyone in radio range can work it out (inferred from ESP32 MAC allocation, not tested). The AP
+password is also written to the log ring that `/log` serves (5229, finding 2).
+
+Remediation: always enroll a random password; do not log it.
+
+### 6. Credentials in firmware: fixed for releases
+
+Release images carry no Wi-Fi credentials or token; `enroll.py` writes them to NVS over USB. A
+local build with a `secrets.h` still compiles them in. NVS and flash are not encrypted, so a node
+in hand gives up its Wi-Fi key and tokens.
+
+### 7. Heartbeat and batch ingest: partly fixed
+
+The node pushes over HTTPS. `deploy/box2/hear_rx` binds loopback, keeps only token hashes and
+refuses batch audio; TLS ends at its tunnel. `deploy/k8s/hear-heartbeat.yaml` still serves plain
+HTTP on a host port 5051, where the legacy routes take a shared `X-Hear-Token`.
+
+### 8. OTA signature: open
+
+`/update` writes whatever an authorized caller sends (5313-5340); there is no secure boot or
+anti-rollback configuration. `flash.py` checks release signatures only with `--verify-signature`.
+
+### 9. Recovery OTA: open
+
+A node with no admin token accepts `/update` from anyone who can reach it
+(`hear_ota_auth_ok`, 1829-1835), so that a bad image can be replaced. `/status` reports it as
+`ota_recovery_open`. Remediation: enroll every node with an admin token, or limit the path to the
+fallback AP.
+
+### 10. Token in the query string: open
+
+`hear_auth_ok` also accepts `?token=` (1815), which ends up in shell history and proxy logs.
+Remediation: header only.
+
+### 11. Shared ingest credential: open
+
+`tools/hear_rx_credentials.py` issues a `site`-scoped credential. A site credential is not bound
+to a device, so one leaked token can write records under any node's `device_id`. Remediation:
+`device`-scoped credentials, one per node (the receiver already supports the scope).
