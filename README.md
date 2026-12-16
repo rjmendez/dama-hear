@@ -33,17 +33,23 @@ listening for).
 
 ## Status
 
-Early. The supersonic module carries real field data and measured results (see
-`docs/findings-2026-09-05.md`); the bioacoustic module is a placeholder. Nothing here is
-deployed.
+As of 2026-12-16 (`7fe5d3f`), read from this repository; no live system was checked.
 
-What exists is the platform in Python — gate, sketch, telemetry, solver, classifier — driven
-from recorded audio. The node firmware is a **proof of concept only** — `firmware/` runs the gate
-and sketch on a XIAO ESP32-S3 against vectors generated from `hear/`, with no microphone, GPS or
-radio attached. The hardware it will run on is not settled: `docs/node-hardware.md` is the sensor bill of materials, `docs/faketec-pin-budget.md`
-is a closed route kept for why it closed.
+| piece | state | where |
+|---|---|---|
+| supersonic module | real field data and measured results | `docs/findings-2026-09-05.md` |
+| bioacoustic module | a tonal detector, no solver or trained model of its own | `modules/bioacoustic/` |
+| node firmware | microphone, GPS PPS, Wi-Fi, SD, HTTP, OTA and HTTPS push on ESP32-S3 boards | `firmware/hear_node/` |
+| receivers | k3s manifests and a box2 (FreeBSD) service | `deploy/k8s/`, `deploy/box2/` |
+| localisation | not at TDoA accuracy: measured node clock error was far over budget on 2026-09-14 | `docs/findings-clap-calibration-2026-09-14.md` |
+| security | open findings, including unauthenticated audio on the node | `SECURITY-REVIEW.md` |
+
+`firmware/hear_poc` is the earlier compute-only proof of concept. `docs/node-hardware.md` is the
+sensor bill of materials; `docs/faketec-pin-budget.md` is a closed route kept for why it closed.
 
     python -m pytest tests -q
+
+Test rules and the two checks CI runs on the tests themselves: `docs/test-writing-rules.md`.
 
 The field captures are not redistributable. Point `DAMA_HEAR_REAL_WAV` at your own single-channel
 WAV to run the recorded-audio test.
@@ -63,7 +69,8 @@ runners:
   what they write;
 - every sketch under `firmware/` compiled with esp32 core 3.3.11 and `-DHEAR_ALLOW_NO_WIFI`, plus a
   build of `hear_node` and `puc_node` without it that must fail on the Wi-Fi guard. The images are
-  kept as workflow artifacts for 14 days.
+  kept as workflow artifacts for 14 days;
+- the test-honesty and test-weakening checks (`docs/test-writing-rules.md`).
 
 Every push to any branch and every pull request also runs `.github/workflows/coord-guard.yml`.
 This repo is public and the site's real position must never be in it, so `tools/coord_guard.py`
