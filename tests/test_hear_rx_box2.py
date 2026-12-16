@@ -1868,3 +1868,21 @@ def test_net_set_fails_when_the_node_stored_something_else(tmp_path):
     with _FakeNode(caps=["prov_push_token_v1"], answer_sha="0" * 64) as host:
         with pytest.raises(NT.TokenError, match="stored a token whose sha256 is not this store's"):
             NT.set_over_net("nyquist", host, admin_token="adm", store=store)
+
+
+def test_canonical_items_under_the_shared_token_may_name_only_the_frames_node(tmp_path, spoolfw):
+    from hear.ingest import envelope as EV
+    frame = json.loads((ROOT / "contracts" / "fixtures" / "hear.ingest.batch.v1"
+                        / "item-identity-mismatch.json").read_text(encoding="utf-8"))
+    frame.pop("credential", None)
+    for item, device in zip(frame["messages"], ("nyquist", "kasami")):
+        item["site_id"], item["device_id"] = SITE, device
+        item["event_id"] = EV.derive_event_id(item)
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, json.dumps(frame).encode(), "canon.1", spoolfw,
+                                         TOKEN)
+    assert status == 200, receipt
+    assert [(r["status"], r["reasons"]) for r in receipt["results"]] == [
+        ("accepted", []), ("refused", ["item_identity_mismatch"])]
+    assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")]
