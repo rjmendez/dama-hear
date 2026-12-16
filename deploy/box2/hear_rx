@@ -79,9 +79,13 @@ hear_rx_start() {
 		install -d -o "$hear_rx_service_user" -g "$hear_rx_service_user" -m 0700 "$d" || return 1
 	done
 	chown "$hear_rx_service_user:$hear_rx_service_user" "$hear_rx_state" && chmod 0700 "$hear_rx_state" || return 1
+	# The cap is applied twice on purpose. daemon -u switches user through the login class, which
+	# resets resource limits: on box2 (2026-12-16) the supervisor ran at vmemoryuse 2621440 KB and the
+	# receiver it started at infinity. The inner limits runs after the switch, so it binds the child.
 	limits -v "$hear_rx_vmem" \
 	daemon -f -H -r -R 5 -u "$hear_rx_service_user" -t hear_rx -P "$hear_rx_run/hear_rx.pid" \
 		-p "$hear_rx_run/hear_rx.child.pid" -o "$hear_rx_log" \
+		limits -v "$hear_rx_vmem" \
 		env HEAR_SILERO_VAD_MODEL="$model" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 		/bin/sh -c 'ulimit -c 0 && umask 077 && n=$1 c=$2 && shift 2 && exec nice -n "$n" cpuset -l "$c" "$@"' sh \
 		"$hear_rx_niceness" "$hear_rx_cpus" \
