@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-mqtt-bridge-code.yaml
-# apply-mode server: 374683 B serialised; 374948 B of annotations against a 262144 B cap.
+# apply-mode server: 374918 B serialised; 375183 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: '6f92990'
-    dama-hear/source-sha256: 'eaa8b15535cebf671e80e79413d03d1d109a9ab4cb7c543ae5f13b32e7176cfc'
+    dama-hear/commit: '3cb259d'
+    dama-hear/source-sha256: 'b1f5283a249c1ba1b4856c007b77b44c39768e81ad3fed76ff4635577d143423'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '374683'
+    dama-hear/serialised-bytes: '374918'
 data:
   hear__init__.py: |
     
@@ -5823,7 +5823,9 @@ data:
                            batch_id: Optional[str]) -> Optional[str]:
             if not site_id or not device_id or not batch_id:
                 return None
-            return os.path.join(self.raw_root, "raw", site_id, device_id, batch_id)
+            # The same names _retain_batch_bytes writes under, so the same directory is found.
+            return os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                                _safe_component(device_id), _safe_component(batch_id))
     
         @staticmethod
         def _write_json(path: str, payload: Any) -> None:
@@ -5867,7 +5869,8 @@ data:
                             batch_id: Optional[str]) -> list[str]:
             if not site_id or not device_id or not batch_id:
                 return []
-            root = os.path.join(self.raw_root, "raw", site_id, device_id)
+            root = os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                                _safe_component(device_id))
             if not os.path.isdir(root):
                 return []
             matches: list[str] = []

@@ -8,7 +8,7 @@ metadata:
   labels:
     app: hear-tag
   annotations:
-    dama-hear/commit: '6f92990'
+    dama-hear/commit: '3cb259d'
     dama-hear/source-sha256: '1e66d92a1a29e852949fec34f7c94e247e2d6d30b07d5e517f1af83bff45881f'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: client

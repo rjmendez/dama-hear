@@ -49,7 +49,7 @@ spec:
         # whatever code it started with, indefinitely. Kept in sync by
         # deploy/k8s/gen_configmap.py (DEPLOYMENT_CHECKSUM_TARGETS) whenever the bundle
         # is regenerated; see tests/test_configmap_sync.py for the guard.
-        checksum/hear-mqtt-bridge-code: 'eaa8b15535cebf671e80e79413d03d1d109a9ab4cb7c543ae5f13b32e7176cfc'
+        checksum/hear-mqtt-bridge-code: 'b1f5283a249c1ba1b4856c007b77b44c39768e81ad3fed76ff4635577d143423'
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet

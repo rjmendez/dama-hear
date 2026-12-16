@@ -8,7 +8,7 @@ metadata:
   labels:
     app: hear-drain
   annotations:
-    dama-hear/commit: '6f92990'
+    dama-hear/commit: '3cb259d'
     dama-hear/source-sha256: 'f1c983ea10197a1ab9c38ce5c9787f4924c2df7080faac0949fcd46b7cc7cfe2'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
