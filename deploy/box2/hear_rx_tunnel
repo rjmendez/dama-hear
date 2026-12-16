@@ -24,7 +24,9 @@ load_rc_config $name
 : ${hear_rx_tunnel_token_file:=/usr/local/etc/hear_rx/tunnel.token}
 : ${hear_rx_tunnel_service_user:=hearcf}
 : ${hear_rx_tunnel_metrics:=127.0.0.1:5052}
-: ${hear_rx_tunnel_vmem:=1536m}
+# Address space, not memory: on box2, 2026-12-16, cloudflared 2026.10.7 ran at VSZ 1336 MB with
+# RSS 48 MB under the old 1536m cap, too little headroom for a process that maps more as it runs.
+: ${hear_rx_tunnel_vmem:=2048m}
 : ${hear_rx_tunnel_gomemlimit:=128MiB}
 : ${hear_rx_tunnel_run:=/var/run}
 : ${hear_rx_tunnel_log:=/var/log/hear_rx_tunnel/tunnel.log}

@@ -635,7 +635,7 @@ BOX2 = ROOT / "deploy" / "box2"
 
 
 @pytest.mark.parametrize("name", ["hear_rx", "hear_rx_tunnel", "hear_rx_install.sh",
-                                  "hear_rx_rollback.sh"])
+                                  "hear_rx_rollback.sh", "hear_rx_sqlite3.sh"])
 def test_box2_scripts_parse_as_posix_sh(name):
     sh = shutil.which("sh")
     if sh is None:
@@ -1136,3 +1136,153 @@ def test_install_reuses_what_it_created_before(tmp_path):
                               etc_marker=OURS)
     assert calls.splitlines() == ["zfs set quota=2G com.sun:auto-snapshot=false zroot/hear_rx",
                                   "chown hearrx:hearrx /var/db/hear_rx"]
+
+
+# --------------------------------------------------------------- _sqlite3 for the copied runtime
+
+SQLITE3_PINS = (
+    "PKG_URL=${HEAR_RX_SQLITE3_PKG_URL:-'https://pkg.FreeBSD.org/FreeBSD:14:amd64/quarterly/All/"
+    "Hashed/py312-sqlite3-3.12.16_10~2$nieymefi.pkg'}",
+    "PKG_SHA=535143077e20e6acb8c7cfc9a3ed357f2ee72b83a9ad0f186fc8bdf08536a017",
+    "SO_SHA=e0121acc697bee0a994290d478438445765bc6a2c12b5019a1dd430c6710aabe",
+)
+SO_MEMBER = "usr/local/lib/python3.12/site-packages/_sqlite3.cpython-312.so"
+
+
+def test_sqlite3_pins_are_the_package_box2_was_fixed_from():
+    # py312-sqlite3-3.12.16_10 (FreeBSD:14:amd64 quarterly, fetched 2026-12-16): its
+    # _sqlite3.cpython-312.so is e0121acc..., byte-identical to the module hand-copied into
+    # box2's /opt/hear-rx/runtime-0d8c564a that day, and the one hear_rx then started with.
+    lines = (BOX2 / "hear_rx_sqlite3.sh").read_text(encoding="utf-8").splitlines()
+    assert [l for l in lines if l.startswith(("PKG_URL=", "PKG_SHA=", "SO_SHA="))] == list(SQLITE3_PINS)
+
+
+def _pkg(path: Path, so: bytes) -> bytes:
+    """A package-shaped tar: the module at the package's own absolute path, plus a manifest."""
+    import io
+    import tarfile
+    with tarfile.open(path, "w") as t:
+        for name, data in (("+COMPACT_MANIFEST", b"{}"), ("/" + SO_MEMBER, so)):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+    return path.read_bytes()
+
+
+def _run_sqlite3(tmp_path, *, so: bytes, pkg_so: bytes | None = None, present: bytes | None = None,
+                 pkg_sha: str | None = None):
+    """hear_rx_sqlite3.sh with its pins re-pointed at a fixture package. fetch is a recording stub;
+    sha256 is a shim for FreeBSD's `sha256 -q` over the real digest; tar is the host's."""
+    sh = shutil.which("sh")
+    if sh is None or shutil.which("sha256sum") is None or shutil.which("tar") is None:
+        pytest.skip("needs sh, sha256sum and tar")
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    pkg = tmp_path / "fixture.pkg"
+    pkg_bytes = _pkg(pkg, so if pkg_so is None else pkg_so)
+    _stub(bin_dir, "fetch", 'echo "fetch $*" >> "%s"\ncp "%s" "$3"' % (calls, pkg))
+    _stub(bin_dir, "sha256", '[ "$1" = -q ] && shift\n[ -f "$1" ] || exit 1\n'
+          'sha256sum "$1" | cut -d" " -f1')
+    script = tmp_path / "hear_rx_sqlite3.sh"
+    src = (BOX2 / "hear_rx_sqlite3.sh").read_text(encoding="utf-8")
+    src = src.replace(SQLITE3_PINS[1], "PKG_SHA=" + (pkg_sha or hashlib.sha256(pkg_bytes).hexdigest()))
+    src = src.replace(SQLITE3_PINS[2], "SO_SHA=" + hashlib.sha256(so).hexdigest())
+    script.write_text(src, encoding="utf-8", newline="\n")
+    rt = tmp_path / "runtime-0d8c564a"
+    dyn = rt / "root" / "usr" / "local" / "lib" / "python3.12" / "lib-dynload"
+    dyn.mkdir(parents=True)
+    dst = dyn / "_sqlite3.cpython-312.so"
+    if present is not None:
+        dst.write_bytes(present)
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]))
+    got = subprocess.run([sh, str(script), str(rt)], capture_output=True, text=True, env=env,
+                         timeout=30)
+    left = sorted(q.name for q in dyn.iterdir())
+    return (got.returncode, got.stdout.strip(), calls.read_text() if calls.exists() else "",
+            dst.read_bytes() if dst.exists() else None, left,
+            oct(dst.stat().st_mode & 0o777) if dst.exists() else None)
+
+
+SO = b"\x7fELF fixture module " * 64
+
+
+def test_sqlite3_is_fetched_verified_and_installed_when_missing(tmp_path):
+    rc, out, calls, got, left, mode = _run_sqlite3(tmp_path, so=SO)
+    import re
+    url = SQLITE3_PINS[0].split(":-'", 1)[1].rstrip("'}")
+    assert (rc, out) == (0, "_sqlite3 installed")
+    assert re.fullmatch(r"fetch -q -o /\S+/pkg %s\n" % re.escape(url), calls), calls
+    assert (got, left, mode) == (SO, ["_sqlite3.cpython-312.so"], "0o444")
+
+
+def test_sqlite3_already_in_place_is_kept_and_nothing_is_fetched(tmp_path):
+    rc, out, calls, got, left, _ = _run_sqlite3(tmp_path, so=SO, present=SO)
+    assert (rc, out, calls, got, left) == (0, "_sqlite3 present", "", SO,
+                                           ["_sqlite3.cpython-312.so"])
+
+
+def test_a_different_module_in_place_is_replaced_by_the_pinned_one(tmp_path):
+    rc, out, _, got, left, _ = _run_sqlite3(tmp_path, so=SO, present=b"some other build")
+    assert (rc, out, got, left) == (0, "_sqlite3 installed", SO, ["_sqlite3.cpython-312.so"])
+
+
+def test_a_package_with_the_wrong_sha256_is_refused_and_nothing_is_installed(tmp_path):
+    rc, out, calls, got, left, _ = _run_sqlite3(tmp_path, so=SO, pkg_sha="0" * 64)
+    assert (rc, out, got, left) == (1, "py312-sqlite3 package sha256 mismatch", None, [])
+
+
+def test_a_module_with_the_wrong_sha256_is_refused_and_nothing_is_installed(tmp_path):
+    # The package matches its pin but carries a different module.
+    rc, out, calls, got, left, _ = _run_sqlite3(tmp_path, so=SO, pkg_so=SO + b"x")
+    assert (rc, out, got, left) == (1, "_sqlite3 module sha256 mismatch", None, [])
+
+
+def test_install_provides_sqlite3_before_it_switches_the_runtime():
+    src = (BOX2 / "hear_rx_install.sh").read_text(encoding="utf-8")
+    step = src.index('sh "$here/hear_rx_sqlite3.sh" "$rt"\n')
+    check = src.index("\"$rt/bin/python\" -c 'import sqlite3' || {")
+    switch = src.index('ln -sfn "$(basename "$rt")" /opt/hear-rx/runtime.new')
+    assert step < check < switch
+
+
+# --------------------------------------------------------------- the tunnel's address-space cap
+
+def _run_tunnel_rc(tmp_path, **rcvars):
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no sh on PATH")
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    _stub(bin_dir, "id", "echo 1006")
+    _stub(bin_dir, "stat", 'echo "0 600"')
+    for name in ("install", "chown", "chmod", "ps"):
+        _stub(bin_dir, name, "exit 0")
+    _stub(bin_dir, "limits", 'echo "limits $*" >> "%s"' % calls)
+    rcsubr = tmp_path / "rc.subr"
+    rcsubr.write_text("load_rc_config() { :; }\nrun_rc_command() { hear_rx_tunnel_start; }\n",
+                      encoding="utf-8", newline="\n")
+    script = tmp_path / "hear_rx_tunnel"
+    script.write_text((BOX2 / "hear_rx_tunnel").read_text(encoding="utf-8")
+                      .replace(". /etc/rc.subr", ". %s" % rcsubr), encoding="utf-8",
+                      newline="\n")
+    token = tmp_path / "tunnel.token"
+    token.write_text("t0ken", encoding="utf-8")
+    (tmp_path / "log").mkdir()          # `install -d` is stubbed
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]),
+               hear_rx_tunnel_token_file=str(token), hear_rx_tunnel_run=str(tmp_path),
+               hear_rx_tunnel_log=str(tmp_path / "log" / "tunnel.log"), **rcvars)
+    got = subprocess.run([sh, str(script), "start"], capture_output=True, text=True, env=env,
+                         timeout=30)
+    return got.returncode, calls.read_text() if calls.exists() else ""
+
+
+def test_rc_starts_the_tunnel_under_a_2048m_address_space_cap(tmp_path):
+    # cloudflared 2026.10.7 on box2: VSZ 1336 MB against the old 1536m default.
+    rc, calls = _run_tunnel_rc(tmp_path)
+    assert rc == 0
+    assert calls.startswith("limits -v 2048m daemon -f -H -r -R 10 -u hearcf -t hear_rx_tunnel ")
+
+
+def test_a_sysrc_tunnel_vmem_overrides_the_default(tmp_path):
+    rc, calls = _run_tunnel_rc(tmp_path, hear_rx_tunnel_vmem="3072m")
+    assert (rc, calls.startswith("limits -v 3072m daemon ")) == (0, True)

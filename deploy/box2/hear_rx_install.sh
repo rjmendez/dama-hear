@@ -61,6 +61,9 @@ if [ ! -d "$rt" ]; then
 	sed -i '' "s|^R=.*|R=$rt/root/usr/local|" "$rt.tmp/bin/python"
 	mv "$rt.tmp" "$rt"
 fi
+# The bma_ml tree has no _sqlite3 and the receiver cannot start without it; pinned, see the script.
+sh "$here/hear_rx_sqlite3.sh" "$rt"
+"$rt/bin/python" -c 'import sqlite3' || { echo "$rt cannot import sqlite3"; exit 1; }
 ln -sfn "$(basename "$rt")" /opt/hear-rx/runtime.new && mv -h /opt/hear-rx/runtime.new /opt/hear-rx/runtime
 
 m=/opt/hear-rx/models/silero_vad.onnx
