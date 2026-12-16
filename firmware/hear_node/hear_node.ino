@@ -3794,8 +3794,16 @@ static int clip_ent_cmp(const void *a, const void *b) {
   return clip_cmp(x->nm, &x->k, y->nm, &y->k);
 }
 
+// A date the expiry already read for a clip still listed, so a rescan does not send it back to
+// the CSVs. clip_q[0..n) is still the previous list while the new one is being built.
+static int64_t clip_cached_utc(const char *nm, int n) {
+  for (int i = 0; i < n; i++) if (strcmp(clip_q[i].nm, nm) == 0) return clip_q[i].utc;
+  return 0;
+}
+
 static void clip_rescan() {
   clip_q_gen++;
+  int prev_n = clip_q_n;
   clip_q_n = 0; clip_used_b = 0; clip_seq = 0;
   if (!sd_ok) return;
   ClipEnt *all = (ClipEnt *)malloc(sizeof(ClipEnt) * LS_MAX_ENTRIES);
@@ -3812,7 +3820,7 @@ static void clip_rescan() {
             snprintf(c.nm, sizeof c.nm, "%s", e.name());
             clip_parse(c.nm, &c.k);
             c.size = (uint32_t)e.size();
-            c.utc = 0;
+            c.utc = clip_cached_utc(c.nm, prev_n);
             if (!c.k.legacy && (!any || c.k.seq > top)) { top = c.k.seq; any = true; }
           } else {
             full = true;
@@ -3831,6 +3839,7 @@ static void clip_rescan() {
     }
     clip_q_n = n - i > CLIP_Q_MAX ? CLIP_Q_MAX : n - i;
     memcpy(clip_q, all + i, sizeof(ClipEnt) * (size_t)clip_q_n);
+    prev_n = clip_q_n;
     clip_used_b = 0;
     for (int j = 0; j < clip_q_n; j++) clip_used_b += clip_q[j].size;
     if (!full || i == 0) break;
@@ -3876,8 +3885,10 @@ static void clip_q_push(const char *path) {
 enum { CE_PH_START = 0, CE_PH_READ, CE_PH_DELETE };
 static uint8_t     ce_phase = CE_PH_START;
 static uint8_t     ce_file = 0;          // 0 = dets-prev.csv, 1 = dets.csv
-static uint32_t    ce_pos = 0;
-static int         ce_ucol = -1, ce_ccol = -1;
+// Read offsets KEPT across sweeps: dates already read stay in clip_q (and survive a rescan), so a
+// sweep reads only what was appended since. A file shorter than its offset was rotated: start over.
+static uint32_t    ce_off[2] = {0, 0};
+static int         ce_ucol_f[2] = {-1, -1}, ce_ccol_f[2] = {-1, -1};
 static int         ce_i = 0;
 static uint32_t    ce_gen = 0;
 static uint32_t    ce_next_ms = 0;
@@ -3895,24 +3906,28 @@ static bool ce_time_now(int64_t *now) {
 static bool ce_read_step() {
   File f = SD.open(CE_FILES[ce_file], FILE_READ);
   if (!f) return true;
-  if (ce_pos >= f.size()) { f.close(); return true; }
-  f.seek(ce_pos);
+  uint32_t size = (uint32_t)f.size();
+  uint32_t &pos = ce_off[ce_file];
+  int &ucol = ce_ucol_f[ce_file], &ccol = ce_ccol_f[ce_file];
+  if (size < pos) { pos = 0; ucol = ccol = -1; }
+  if (pos >= size) { f.close(); return true; }
+  f.seek(pos);
   int n = f.read((uint8_t *)ce_buf, CE_READ_B);
-  bool eof = (uint32_t)ce_pos + (uint32_t)(n > 0 ? n : 0) >= f.size();
   f.close();
   if (n <= 0) return true;
+  bool eof = pos + (uint32_t)n >= size;
   ce_buf[n] = 0;
   char *line = ce_buf;
   char *nl;
   int used = 0;
   while ((nl = strchr(line, '\n')) != NULL) {
     *nl = 0;
-    if (ce_pos + (uint32_t)(line - ce_buf) == 0) {
+    if (pos + (uint32_t)(line - ce_buf) == 0) {
       // The header names the columns; a file without utc_us and clip dates nothing.
-      if (!ce_header_cols(line, &ce_ucol, &ce_ccol)) return true;
-    } else if (ce_ucol >= 0) {
+      if (!ce_header_cols(line, &ucol, &ccol)) { ucol = ccol = -1; pos = size; return true; }
+    } else if (ucol >= 0) {
       int64_t utc = 0; char base[64];
-      if (ce_row(line, ce_ucol, ce_ccol, &utc, base, sizeof base) && utc) {
+      if (ce_row(line, ucol, ccol, &utc, base, sizeof base) && utc) {
         for (int i = 0; i < clip_q_n; i++)
           if (strcmp(clip_q[i].nm, base) == 0) { clip_q[i].utc = utc; break; }
       }
@@ -3921,13 +3936,21 @@ static bool ce_read_step() {
     used = (int)(line - ce_buf);
   }
   if (used == 0) {
-    // No newline in a whole buffer: not a row this node writes. Step over it.
+    // No newline in a whole buffer: not a row this node writes. Step over it -- unless it is the
+    // unfinished last line, which the next sweep reads once it is complete.
     if (eof) return true;
-    ce_pos += (uint32_t)n;
+    pos += (uint32_t)n;
     return false;
   }
-  ce_pos += (uint32_t)used;
+  pos += (uint32_t)used;
   return eof && used == n;
+}
+
+// The clip's sample index through the running boot's anchors; 0 when not mappable.
+static int64_t ce_sample_utc(uint8_t legacy, uint32_t sample) {
+  int64_t u = 0;
+  if (legacy || !sample_to_utc(sample, &u)) return 0;
+  return u;
 }
 
 static void clip_expiry_tick() {
@@ -3940,30 +3963,27 @@ static void clip_expiry_tick() {
     return;
   }
   if (ce_phase != CE_PH_START && ce_gen != clip_q_gen) ce_phase = CE_PH_START;
-  uint32_t up_s = (uint32_t)((millis() - boot_ms) / 1000UL);
   if (ce_phase == CE_PH_START) {
     ce_gen = clip_q_gen;
     bool need = false;
     for (int i = 0; i < clip_q_n && !need; i++)
       need = !clip_q[i].utc && ce_is_clip_name(clip_q[i].nm) &&
-             !(ce_this_boot(clip_q[i].nm, clip_rand) && (int64_t)up_s * 1000000LL < CE_MAX_AGE_US);
-    ce_file = 0; ce_pos = 0; ce_ucol = ce_ccol = -1; ce_i = 0;
+             !ce_this_boot(clip_q[i].nm, clip_rand);
+    ce_file = 0; ce_i = 0;
     ce_phase = need ? CE_PH_READ : CE_PH_DELETE;
     ce_state = need ? "reading" : "deciding";
     return;
   }
   if (ce_phase == CE_PH_READ) {
-    if (ce_read_step()) {
-      if (++ce_file >= 2) { ce_phase = CE_PH_DELETE; ce_state = "deciding"; }
-      ce_pos = 0; ce_ucol = ce_ccol = -1;
-    }
+    if (ce_read_step() && ++ce_file >= 2) { ce_phase = CE_PH_DELETE; ce_state = "deciding"; }
     return;
   }
   int gone = 0;
   while (ce_i < clip_q_n && gone < CE_DEL_PER_PASS) {
     ClipEnt &c = clip_q[ce_i];
+    int tb = ce_this_boot(c.nm, clip_rand);
     int d = ce_is_clip_name(c.nm)
-          ? ce_decide(1, now, ce_this_boot(c.nm, clip_rand), up_s, c.utc, CE_MAX_AGE_US)
+          ? ce_judge(1, now, tb, c.utc, tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0, CE_MAX_AGE_US)
           : CE_KEEP;
     if (d != CE_EXPIRE) { ce_i++; continue; }
     if (!clip_remove(c.nm)) { ce_i++; continue; }

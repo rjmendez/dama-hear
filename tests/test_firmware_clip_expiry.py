@@ -37,8 +37,8 @@ def ce(tmp_path_factory):
     d = tmp_path_factory.mktemp("clip_expiry")
     (d / "w.c").write_text(
         '#include "%s"\n' % HDR
-        + "int w_decide(int t,long long now,int tb,unsigned up,long long cu,long long max)"
-          "{return ce_decide(t,now,tb,up,cu,max);}\n"
+        + "int w_judge(int t,long long now,int tb,long long ru,long long su,long long max)"
+          "{return ce_judge(t,now,tb,ru,su,max);}\n"
           "int w_name(const char*n){return ce_is_clip_name(n);}\n"
           "int w_cols(const char*h,int*u,int*c){return ce_header_cols(h,u,c);}\n"
           "int w_row(const char*l,int u,int c,long long*t,char*b,unsigned long n)"
@@ -49,8 +49,8 @@ def ce(tmp_path_factory):
     subprocess.run([cc, "-std=c99", "-Wall", "-Werror", "-shared", "-fPIC", "-o", str(so),
                     str(d / "w.c")], check=True)
     lib = ctypes.CDLL(str(so))
-    lib.w_decide.argtypes = [ctypes.c_int, ctypes.c_longlong, ctypes.c_int, ctypes.c_uint,
-                             ctypes.c_longlong, ctypes.c_longlong]
+    lib.w_judge.argtypes = [ctypes.c_int, ctypes.c_longlong, ctypes.c_int, ctypes.c_longlong,
+                            ctypes.c_longlong, ctypes.c_longlong]
     lib.w_name.argtypes = [ctypes.c_char_p]
     lib.w_cols.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
                            ctypes.POINTER(ctypes.c_int)]
@@ -64,8 +64,9 @@ def ce(tmp_path_factory):
 WAIT, KEEP, EXPIRE = 0, 1, 2
 
 
-def _decide(ce, *, time_ok=1, now=NOW, this_boot=0, up=10, clip_utc=0):
-    return ce.w_decide(time_ok, now, this_boot, up, clip_utc, DAY)
+def _decide(ce, *, time_ok=1, now=NOW, this_boot=0, clip_utc=0, sample_utc=0):
+    """ce_judge(), the one call clip_expiry_tick() makes per clip: row date, sample date."""
+    return ce.w_judge(time_ok, now, this_boot, clip_utc, sample_utc, DAY)
 
 
 class TestTheBoundary:
@@ -111,14 +112,30 @@ class TestUnknownTimeCountsAsExpired:
 
 
 class TestTheRunningBootsClips:
-    def test_an_undated_clip_of_this_boot_stays_while_uptime_is_under_24_h(self, ce):
-        assert _decide(ce, this_boot=1, up=86399, clip_utc=0) == KEEP
+    """A clip written seconds ago has no dets row yet (rows wait for the clip to resolve). Dated
+    by uptime alone, a node up past 24 h deleted its newest clip; it is dated from its sample."""
 
-    def test_at_24_h_uptime_an_undated_clip_of_this_boot_is_no_longer_protected(self, ce):
-        assert _decide(ce, this_boot=1, up=86400, clip_utc=0) == EXPIRE
+    def test_a_fresh_clip_with_no_row_on_a_node_up_30_h_stays(self, ce):
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=NOW - 5 * 1000000) == KEEP
 
-    def test_twin_a_dated_clip_of_a_long_boot_is_judged_by_its_date(self, ce):
-        assert _decide(ce, this_boot=1, up=200000, clip_utc=NOW - H) == KEEP
+    def test_a_this_boot_clip_whose_sample_dates_it_24_h_back_expires(self, ce):
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=NOW - DAY) == EXPIRE
+
+    def test_twin_one_microsecond_younger_by_sample_stays(self, ce):
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=NOW - DAY + 1) == KEEP
+
+    def test_the_row_date_wins_over_the_sample_date(self, ce):
+        assert _decide(ce, this_boot=1, clip_utc=NOW - DAY, sample_utc=NOW - H) == EXPIRE
+
+    def test_a_sample_date_means_nothing_for_another_boots_clip(self, ce):
+        assert _decide(ce, this_boot=0, clip_utc=0, sample_utc=NOW - H) == EXPIRE
+
+    def test_an_undated_clip_of_this_boot_is_kept(self, ce):
+        assert _decide(ce, this_boot=1, clip_utc=0, sample_utc=0) == KEEP
+
+    def test_a_future_sample_date_is_no_date(self, ce):
+        assert _decide(ce, this_boot=1, sample_utc=NOW + 61 * 1000000) == KEEP
+        assert _decide(ce, this_boot=0, clip_utc=NOW + 61 * 1000000) == EXPIRE
 
     def test_the_boot_tag_identifies_this_boots_clips(self, ce):
         assert ce.w_boot(CLIP.encode(), b"a1b2c3") == 1
@@ -186,6 +203,13 @@ class TestTheDetsRowsAreTheTimeBase:
         assert self._row(ce, self._line(1767225600000000, "/clips/" + CLIP)) == (
             1, 1767225600000000, CLIP)
 
+    def test_a_stamp_past_2100_is_undated(self, ce):
+        assert self._row(ce, self._line(4102444800000001, "/clips/" + CLIP)) == (1, 0, CLIP)
+
+    def test_twin_2100_itself_is_a_date(self, ce):
+        assert self._row(ce, self._line(4102444800000000, "/clips/" + CLIP)) == (
+            1, 4102444800000000, CLIP)
+
     def test_a_negative_stamp_is_undated(self, ce):
         assert self._row(ce, self._line(-5, "/clips/" + CLIP)) == (1, 0, CLIP)
 
@@ -200,4 +224,9 @@ def test_the_sketch_runs_the_sweep_every_loop_pass_and_reports_it():
     code = _code()
     loop = code[code.index("void loop()"):]
     assert "clip_expiry_tick();" in loop
+    tick = code[code.index("static void clip_expiry_tick()"):]
+    tick = tick[:tick.index("\n}\n")]
+    # the decision is ce_judge with the clip's row date AND, for this boot, its sample date
+    assert "ce_judge(1, now, tb, c.utc, tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0, " \
+           "CE_MAX_AGE_US)" in tick
     assert '\\"expired\\":%lu,\\"expired_unknown\\":%lu,\\"expiry\\":\\"%s\\"' in code

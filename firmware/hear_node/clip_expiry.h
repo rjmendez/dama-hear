@@ -7,7 +7,8 @@
 // that detection's `utc_us`. Columns are located by NAME in each file's header, so a file written
 // under an older header is read by its own layout, and a file with no such columns names nothing.
 //
-// Clips of the running boot need no row: none of them is older than the uptime.
+// Clips of the running boot are also dated from their sample index through the boot's own
+// (UTC, sample) anchors, because a just-written clip has no row yet.
 //
 // ⚠️NOTHING IS DELETED UNTIL THIS NODE'S OWN TIME IS TRUSTWORTHY. Once it is, a clip whose time is
 // unknown (no row, a row stamped 0, or a stamp in the future) counts as expired: it cannot be
@@ -92,19 +93,28 @@ static inline int ce_row(const char *line, int utc_col, int clip_col,
   return 1;
 }
 
-// What to do with one clip.
-//   time_ok    the node's own UTC is trustworthy now (GPS-anchored, holdover or locked)
-//   now_us     that UTC
-//   this_boot  the clip was written by the running boot
-//   uptime_s   seconds since this boot
-//   clip_utc   the clip's detection time, 0 = unknown
-static inline int ce_decide(int time_ok, int64_t now_us, int this_boot, uint32_t uptime_s,
-                            int64_t clip_utc, int64_t max_age_us) {
+// What to do with one clip, from what the node knows about it. This is the ONE call
+// clip_expiry_tick() makes per clip, so these inputs are the whole decision.
+//   time_ok     the node's own UTC is trustworthy now (GPS-anchored, holdover or locked)
+//   now_us      that UTC
+//   this_boot   the clip was written by the running boot (its random tag)
+//   row_utc     utc_us of the dets row naming the clip, 0 = no dated row (yet)
+//   sample_utc  this boot only: the clip's sample index through the running boot's (UTC, sample)
+//               anchors, 0 = not mappable. A clip just written has no row for up to ~10 s, so
+//               without this a node up for more than 24 h would delete its newest clip.
+//
+// The clip's time is the row's, else (this boot) the sample's; a time more than
+// CE_FUTURE_SLACK_US ahead of now is not a time. With a time: expire at >= max_age_us. Without:
+// another boot's clip expires (it cannot be shown to be young); this boot's is kept.
+static inline int ce_judge(int time_ok, int64_t now_us, int this_boot, int64_t row_utc,
+                           int64_t sample_utc, int64_t max_age_us) {
   if (!time_ok || now_us < CE_UTC_FLOOR_US) return CE_WAIT;
-  if (this_boot && (int64_t)uptime_s * 1000000LL < max_age_us) return CE_KEEP;
-  if (clip_utc >= CE_UTC_FLOOR_US && clip_utc <= now_us + CE_FUTURE_SLACK_US)
-    return now_us - clip_utc >= max_age_us ? CE_EXPIRE : CE_KEEP;
-  return CE_EXPIRE;
+  int64_t t = 0;
+  if (row_utc >= CE_UTC_FLOOR_US && row_utc <= now_us + CE_FUTURE_SLACK_US) t = row_utc;
+  else if (this_boot && sample_utc >= CE_UTC_FLOOR_US && sample_utc <= now_us + CE_FUTURE_SLACK_US)
+    t = sample_utc;
+  if (t) return now_us - t >= max_age_us ? CE_EXPIRE : CE_KEEP;
+  return this_boot ? CE_KEEP : CE_EXPIRE;
 }
 
 // Was the clip named nm written by the running boot? Every boot draws a fresh CLIP_RAND_HEX
