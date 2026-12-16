@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-mqtt-bridge-code.yaml
-# apply-mode server: 384815 B serialised; 385080 B of annotations against a 262144 B cap.
+# apply-mode server: 387039 B serialised; 387304 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: 'ac4502f'
-    dama-hear/source-sha256: '372257afa02d9030e34385c5af147f3db2f122ac1607c0fcfc0a5c67995c5607'
+    dama-hear/commit: '8166e44'
+    dama-hear/source-sha256: '729a23d615a1e8627eecd3876d88f26ac6611f466aadbbee59bcbd4788fd7ae8'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '384815'
+    dama-hear/serialised-bytes: '387039'
 data:
   hear__init__.py: |
     
@@ -3156,6 +3156,7 @@ data:
     import hashlib
     import json
     import logging
+    import math
     import os
     from pathlib import Path
     import re
@@ -4152,55 +4153,84 @@ data:
         )
     
         def configure_retention(self, *, max_age_s: float, max_rows: int, floor_s: float,
-                                include_unacknowledged: bool) -> None:
+                                include_unacknowledged: bool, sweep_limit: int = 5000) -> None:
             """Turn on prune_retention(). Raises ValueError for a policy that could delete a row
-            younger than the floor or that bounds nothing."""
+            younger than the floor, that bounds nothing, or that is not a finite number."""
+            for name, value in (("floor", floor_s), ("max age", max_age_s)):
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError("retention %s must be a finite number, got %r" % (name, value))
             if floor_s < 3600:
                 raise ValueError("retention floor must be at least 3600 s, got %r" % (floor_s,))
             if max_age_s and max_age_s < floor_s:
                 raise ValueError("retention max age %r s is under the floor %r s" % (max_age_s, floor_s))
             if max_age_s <= 0 and max_rows <= 0:
                 raise ValueError("retention needs a max age or a max row count")
+            if sweep_limit < 1:
+                raise ValueError("retention sweep limit must be at least 1, got %r" % (sweep_limit,))
             self.retention = {"max_age_s": float(max_age_s), "max_rows": int(max_rows),
                               "floor_s": float(floor_s),
-                              "include_unacknowledged": bool(include_unacknowledged)}
+                              "include_unacknowledged": bool(include_unacknowledged),
+                              "sweep_limit": int(sweep_limit)}
             self._retention_last: Dict[str, Any] = {}
     
         def prune_retention(self, now: Optional[datetime] = None) -> Dict[str, int]:
             """Delete rows past the max age, then the oldest rows past the row cap, per table, never
-            a row younger than the floor. durable_records is included only when the cache is off
-            (include_unacknowledged): otherwise prune_acknowledged() owns it. Returns rows deleted
-            per table; rows the cap wanted but the floor kept are reported as held_<table>."""
+            a row under the floor. durable_records is included only when the cache is off
+            (include_unacknowledged): otherwise prune_acknowledged() owns it.
+    
+            The wall clock is not trusted on its own. Ages are measured from min(now, the table's
+            newest stored timestamp), so a clock stepped forward cannot age the whole ledger out;
+            a table whose newest row is ahead of now (clock stepped back) is skipped for the sweep;
+            and a row inserted after any row inside the floor is kept whatever its timestamp says
+            (a row written while the clock was slow is not "old"). At most sweep_limit rows go per
+            table per sweep. Returns rows deleted per table; held_<table> counts rows the cap wanted
+            but the floor kept, skipped_<table> marks a table skipped for the clock."""
             policy = getattr(self, "retention", None)
             if not policy:
                 return {}
-            now = now or datetime.now(timezone.utc)
-            floor_cut = _iso(now - timedelta(seconds=policy["floor_s"]))
-            age_cut = (_iso(now - timedelta(seconds=policy["max_age_s"]))
-                       if policy["max_age_s"] > 0 else None)
+            now_iso = _iso(now or datetime.now(timezone.utc))
             out: Dict[str, int] = {}
             with self._lock, self._transaction() as con:
                 for table, when, key, children in self._RETAINED:
                     if table == "durable_records" and not policy["include_unacknowledged"]:
                         continue
+                    newest = con.execute("SELECT MAX(%s) FROM %s" % (when, table)).fetchone()[0]
+                    if newest is None:
+                        out[table] = 0
+                        continue
+                    try:
+                        ref = _parse_utc(str(newest))
+                    except ValueError:
+                        ref = None
+                    if ref is None or str(newest) > now_iso:
+                        out[table] = 0
+                        out["skipped_" + table] = 1
+                        continue
+                    floor_cut = _iso(ref - timedelta(seconds=policy["floor_s"]))
+                    guard = con.execute("SELECT MIN(rowid) FROM %s WHERE %s >= ?" % (table, when),
+                                        (floor_cut,)).fetchone()[0]
+                    eligible = "%s < ?" % when + ("" if guard is None else " AND rowid < %d" % guard)
+                    limit = policy["sweep_limit"]
                     doomed: list[str] = []
-                    if age_cut is not None:
+                    if policy["max_age_s"] > 0:
+                        age_cut = _iso(ref - timedelta(seconds=policy["max_age_s"]))
                         doomed += [r[0] for r in con.execute(
-                            "SELECT %s FROM %s WHERE %s < ? AND %s < ?" % (key, table, when, when),
-                            (age_cut, floor_cut))]
+                            "SELECT %s FROM %s WHERE %s AND %s < ? ORDER BY %s, %s LIMIT ?"
+                            % (key, table, eligible, when, when, key),
+                            (floor_cut, age_cut, limit))]
                     held = 0
-                    if policy["max_rows"] > 0:
+                    if policy["max_rows"] > 0 and len(doomed) < limit:
                         total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
                         excess = total - len(doomed) - policy["max_rows"]
                         if excess > 0:
                             gone = set(doomed)
                             extra = [r[0] for r in con.execute(
-                                "SELECT %s FROM %s WHERE %s < ? ORDER BY %s, %s LIMIT ?"
-                                % (key, table, when, when, key),
+                                "SELECT %s FROM %s WHERE %s ORDER BY %s, %s LIMIT ?"
+                                % (key, table, eligible, when, key),
                                 (floor_cut, excess + len(gone)))
                                 if r[0] not in gone][:excess]
-                            doomed += extra
                             held = excess - len(extra)
+                            doomed += extra[:limit - len(doomed)]
                     for start in range(0, len(doomed), 500):
                         part = doomed[start:start + 500]
                         marks = ",".join("?" for _ in part)
@@ -4210,7 +4240,7 @@ data:
                     out[table] = len(doomed)
                     if held:
                         out["held_" + table] = held
-            self._retention_last = {"at": _iso(now), **out}
+            self._retention_last = {"at": now_iso, **out}
             return out
     
         def retention_health(self) -> Dict[str, Any]:
@@ -6248,6 +6278,11 @@ data:
     
     def _iso(when: datetime) -> str:
         return when.isoformat(timespec="seconds").replace("+00:00", "Z")
+    
+    
+    def _parse_utc(value: str) -> datetime:
+        """Inverse of _iso(). Raises ValueError for anything else."""
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     
     
     def encode_json(data: Mapping[str, Any]) -> str:
