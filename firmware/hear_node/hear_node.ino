@@ -2938,7 +2938,10 @@ static bool spool_scan_segments(bool repair_tail) {
   if (!sd_ok || !spool_scan_buf) return false;
   spool_segment_count = 0;
   spool_backlog_records = 0;
-  spool_next_seq = 1;
+  // Never below the watermark, whatever the card holds. A drained spool has no segments left, and
+  // starting at 1 again after a reboot gave the next acked_seq records sequence numbers the
+  // watermark already covered: collect_batch skips them as acknowledged, so they were never sent.
+  spool_next_seq = spool_acked_seq + 1u;
   spool_oldest_seq = 0;
   File dir = SD.open(HEAR_SPOOL_DIR);
   if (!dir || !dir.isDirectory()) {
@@ -3079,7 +3082,6 @@ static bool spool_apply_watermark(const hear_spool_batch_plan_t *batch, const ui
 static void spool_drop_acked(uint32_t acked_records) {
   spool_backlog_records = acked_records < spool_backlog_records
                               ? spool_backlog_records - acked_records : 0u;
-  if (!spool_backlog_records) spool_oldest_seq = spool_acked_seq + 1u;
   size_t keep = 0;
   for (size_t i = 0; i < spool_segment_count; ++i) {
     const struct HearSpoolSegmentInfo seg = spool_segments[i];
@@ -3089,6 +3091,12 @@ static void spool_drop_acked(uint32_t acked_records) {
     spool_segments[keep++] = seg;
   }
   spool_segment_count = keep;
+  // An empty spool starts its file names over, as spool_scan_segments() does for an empty card:
+  // the index is 16 bits and the name has four digits, so a long-lived node would otherwise wrap.
+  if (!spool_segment_count) {
+    spool_gen = 1;
+    spool_next_segment_idx = 1;
+  }
 }
 
 static bool spool_append_event(const struct HearPushEvent *src) {

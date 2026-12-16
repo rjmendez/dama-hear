@@ -72,7 +72,12 @@ FUNCS = [_fn(CODE, s) for s in (
     "static bool spool_rewrite_segment_prefix(", "static bool spool_scan_segments(",
     "static void spool_load_watermark(", "static bool spool_apply_watermark(",
     "static void spool_drop_acked(", "static bool spool_collect_batch(",
-    "static bool spool_read_receipt(", "static void spool_pump(")]
+    "static bool spool_read_receipt(", "static bool spool_append_event(",
+    "static void spool_pump(")]
+# The real spool_post_batch, under another name: spool_pump() above is driven against a recording
+# stand-in, and this one against a scripted socket.
+REAL_POST = _fn(CODE, "static bool spool_post_batch(").replace(
+    "static bool spool_post_batch(", "static bool real_spool_post_batch(", 1)
 DEFINES = "".join("#define %s %s\n" % (n, _define(CODE, n)) for n in (
     "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
     "HEAR_PUSH_FAIL_LOG_MS"))
@@ -114,6 +119,7 @@ static int sim_write_fails, sim_remove_fails;
 static void sim_read_cost(size_t n) { sim_read_bytes += n; sim_charge_us((uint64_t)n * %(us_per_kb)dULL / 1024ULL); }
 #define FILE_READ "r"
 #define FILE_WRITE "w"
+#define FILE_APPEND "a"
 class File {
  public:
   std::string path; bool ok = false, dir = false; size_t pos = 0;
@@ -147,6 +153,7 @@ class FakeSD {
     std::string s(p);
     if (s == "/spool") return File(s, true);
     if (!strcmp(mode, FILE_WRITE)) { sim_files[s].clear(); return File(s, false); }
+    if (!strcmp(mode, FILE_APPEND)) { sim_files[s]; return File(s, false); }
     return sim_files.count(s) ? File(s, false) : File();
   }
   bool exists(const char *p) { return sim_files.count(p) != 0; }
@@ -163,6 +170,55 @@ class Client {
   virtual uint8_t connected() = 0;
 };
 #define WL_CONNECTED 3
+class String {
+ public:
+  std::string s;
+  String() {}
+  String(const std::string &x) : s(x) {}
+  unsigned length() const { return (unsigned)s.size(); }
+  bool startsWith(const char *p) const { return s.compare(0, strlen(p), p) == 0; }
+  String substring(unsigned a, unsigned b) const { return String(s.substr(a, b - a)); }
+  long toInt() const { return atol(s.c_str()); }
+  bool operator==(const char *p) const { return s == p; }
+  const char *c_str() const { return s.c_str(); }
+};
+// A plain-TCP client (HEAR_PUSH_TLS 0) serving a scripted response: bytes [0, split_at) at once,
+// the rest at second_ms, the peer closing at close_ms. read() returns -1 with nothing buffered,
+// like NetworkClientSecure::read(); readStringUntil() is Stream's, one timedRead() per byte.
+static const uint8_t *sim_rsp; static size_t sim_rsp_len, sim_rsp_pos;
+static uint32_t sim_rsp_split, sim_rsp_second_ms, sim_rsp_close_ms;
+static std::string sim_request;
+class WiFiClient : public Client {
+  uint32_t to_ = 1000;
+  size_t ready() { return millis() >= sim_rsp_second_ms ? sim_rsp_len : (sim_rsp_split < sim_rsp_len ? sim_rsp_split : sim_rsp_len); }
+ public:
+  void setNoDelay(bool) {}
+  int connect(const char *, uint16_t, uint32_t) { return 1; }
+  size_t write(const uint8_t *b, size_t n) { sim_request.append((const char *)b, n); return n; }
+  void setTimeout(uint32_t ms) { to_ = ms; }
+  int available() override { return (int)(ready() - sim_rsp_pos); }
+  int read(uint8_t *b, size_t n) override {
+    size_t k = ready() - sim_rsp_pos; if (k > n) k = n; if (!k) return -1;
+    memcpy(b, sim_rsp + sim_rsp_pos, k); sim_rsp_pos += k; return (int)k;
+  }
+  uint8_t connected() override { return millis() < sim_rsp_close_ms; }
+  String readStringUntil(char t) {
+    std::string out;
+    for (;;) {
+      uint32_t start = millis(); uint8_t c; int n;
+      while ((n = read(&c, 1)) < 0 && millis() - start < to_) delay(1);
+      if (n < 0 || c == (uint8_t)t) break;
+      out += (char)c;
+    }
+    return String(out);
+  }
+  void stop() {}
+};
+#define HEAR_PUSH_TLS 0
+#define HEAR_PUSH_PORT 443u
+#define HEAR_PUSH_CONNECT_TIMEOUT_MS 3000u
+#define HEAR_PUSH_REQ_HEADER_MAX 1024u
+static const char *push_host_runtime() { return "rx.example"; }
 struct { int status() { return WL_CONNECTED; } } WiFi;
 static bool sd_ok = true, sta_ok = true;
 static char node_id[24] = "nyquist";
@@ -174,6 +230,14 @@ static int64_t clock_boot_epoch_us() { return 0; }
 %(defines)s
 %(types)s
 %(state)s
+struct HearPushEvent {};
+static void push_fill_event(const struct HearPushEvent *, hear_push_event_t *ev) {
+  ev->device_id = "nyquist"; ev->node_class = "xiao-s3-pps"; ev->fw_version = "f";
+  ev->event_type = "clip_written"; ev->clock_state = "FAULT"; ev->boot_id = "0011223344556677";
+  ev->clip_basename = "a.wav";
+}
+static bool sd_cache_prune(size_t, const char *) { return true; }
+static bool sd_cache_above_target(size_t) { return true; }
 
 // spool_post_batch is the network; it is replaced by a recording stand-in that does what the
 // real one does to the watchdog and the clock (feed on entry, then one TLS round trip), and
@@ -188,7 +252,9 @@ static bool spool_post_batch(const char *body, size_t, const char *, int *code_o
   std::string id(b, strchr(b, '"') - b);
   int items = 0;
   for (const char *p = body; (p = strstr(p, "{\"i\":")); ++p) items++;
-  sim_first_seq_posted[sim_posts++] = (uint32_t)atoi(strstr(body, "{\"i\":") + 5);
+  for (const char *p = body; (p = strstr(p, "\"telemetry_path\"")); ++p) items++;
+  const char *first = strstr(body, "{\"i\":");
+  sim_first_seq_posted[sim_posts++] = first ? (uint32_t)atoi(first + 5) : 0;
   std::string r = "{\"batch_schema_version\":1,\"batch_id\":\"" + id +
                   "\",\"ack_through_index\":" + std::to_string(sim_ack_through < items ? sim_ack_through : items - 1) +
                   ",\"retry_after_s\":null,\"results\":[";
@@ -202,6 +268,8 @@ static bool spool_post_batch(const char *body, size_t, const char *, int *code_o
 }
 
 %(funcs)s
+
+%(real_post)s
 
 // ---- driver ----------------------------------------------------------------------------------
 extern "C" {
@@ -259,6 +327,25 @@ uint32_t sim_oldest(void) { return spool_oldest_seq; }
 uint32_t sim_failures(void) { return spool_failures; }
 uint32_t sim_segments(void) { return (uint32_t)spool_segment_count; }
 int sim_file_count(void) { int n = 0; for (auto &kv : sim_files) n += kv.first.find("/spool/seg-") == 0; return n; }
+// A watermark already on the card, as a previous boot's accepted batches left it.
+int sim_set_watermark(uint32_t acked) {
+  hear_spool_watermark_t wm = {};
+  memcpy(wm.boot_id, "0011223344556677", 17); wm.gen = 1; wm.acked_seq = acked; wm.oldest_seq = acked + 1u;
+  uint8_t b[HEAR_SPOOL_WATERMARK_BYTES];
+  if (!hear_spool_watermark_encode(&wm, b, sizeof b)) return 0;
+  sim_files["/spool/ack-a.state"].assign(b, b + sizeof b);
+  return 1;
+}
+int sim_append(int n) { HearPushEvent ev; int ok = 0; for (int i = 0; i < n; ++i) ok += spool_append_event(&ev) ? 1 : 0; return ok; }
+uint32_t sim_next_seq(void) { return spool_next_seq; }
+int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
+int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
+             int *code, size_t *receipt_len) {
+  sim_rsp = rsp; sim_rsp_len = len; sim_rsp_pos = 0; sim_rsp_split = split_at;
+  sim_rsp_second_ms = second_ms; sim_rsp_close_ms = close_ms; sim_request.clear();
+  sim_us = sim_last_feed_us = 0; sim_panic = 0; sim_max_gap_us = 0;
+  return real_spool_post_batch("{}", 2, "k", code, receipt_len) ? 1 : 0;
+}
 uint32_t sim_watermark_acked(void) {
   hear_spool_watermark_t wm;
   std::vector<uint8_t> &a = sim_files["/spool/ack-a.state"], &b = sim_files["/spool/ack-b.state"];
@@ -301,7 +388,7 @@ def sim(tmp_path_factory):
     d = tmp_path_factory.mktemp("spool_drain_wdt")
     src = HARNESS % {"wdt": WDT_MS, "us_per_kb": SD_US_PER_KB, "post_ms": POST_MS,
                      "defines": DEFINES, "types": SPOOL_TYPES, "state": SPOOL_STATE,
-                     "funcs": "\n\n".join(FUNCS)}
+                     "funcs": "\n\n".join(FUNCS), "real_post": REAL_POST}
     (d / "h.cpp").write_text(src, encoding="utf-8")
     so = d / "h.so"
     r = subprocess.run([cxx, "-std=c++17", "-O1", "-fPIC", "-shared", "-w", "-I", str(FW),
@@ -309,7 +396,12 @@ def sim(tmp_path_factory):
     assert r.returncode == 0, r.stderr[-4000:]
     lib = ctypes.CDLL(str(so))
     lib.sim_bytes_read.restype = ctypes.c_uint64
-    for name in ("sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
+    lib.sim_set_watermark.argtypes = [ctypes.c_uint32]
+    lib.sim_has_file.argtypes = [ctypes.c_char_p]
+    lib.sim_post.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
+                             ctypes.c_uint32, ctypes.POINTER(ctypes.c_int),
+                             ctypes.POINTER(ctypes.c_size_t)]
+    for name in ("sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
                  "sim_segments", "sim_watermark_acked", "sim_posted_first"):
         getattr(lib, name).restype = ctypes.c_uint32
     lib.sim_receipt.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_long, ctypes.c_uint32,
@@ -318,9 +410,11 @@ def sim(tmp_path_factory):
     return lib
 
 
-def _boot(sim, segs, per_seg=PER_SEG):
+def _boot(sim, segs, per_seg=PER_SEG, acked=None):
     sim.sim_reset()
     assert sim.sim_fill(segs, per_seg, PAYLOAD) == segs * per_seg
+    if acked is not None:
+        assert sim.sim_set_watermark(acked) == 1
     assert sim.sim_boot() == 1
     return segs * per_seg
 
@@ -493,3 +587,92 @@ def test_content_length_is_read_from_its_header(hdr, line, want):
 ])
 def test_anything_else_is_not_a_content_length(hdr, line):
     assert hdr.w_cl(line, len(line)) == -1
+
+
+# ------------------------------------------------- after a drain, and on a card the boot left
+
+def _drain(sim):
+    n = _boot(sim, 3, per_seg=10)      # 30 records: 4 batches of 8 and one of 6
+    for _ in range(5):
+        sim.sim_pass()
+    assert (sim.sim_backlog(), sim.sim_watermark_acked(), sim.sim_file_count()) == (0, n, 0)
+    return n
+
+
+def test_a_reboot_after_a_full_drain_numbers_new_records_above_the_watermark(sim):
+    n = _drain(sim)
+    assert sim.sim_boot() == 1          # the card: two ack slots, no segments
+    assert (sim.sim_next_seq(), sim.sim_oldest(), sim.sim_backlog()) == (n + 1, n + 1, 0)
+
+
+def test_records_spooled_after_that_reboot_are_sent(sim):
+    # Before the fix they were numbered 1..8, under the watermark (30): collect_batch skipped them
+    # as acknowledged and nothing was ever posted.
+    n = _drain(sim)
+    assert sim.sim_boot() == 1
+    posts = sim.sim_post_count()
+    assert sim.sim_append(8) == 8
+    sim.sim_pass()
+    assert (sim.sim_post_count() - posts, sim.sim_watermark_acked(), sim.sim_backlog()) == (1, n + 8, 0)
+
+
+def test_a_boot_with_records_left_numbers_new_records_after_the_newest(sim):
+    # Positive twin: segments on the card set the next number, not the watermark.
+    n = _boot(sim, 3, per_seg=10, acked=5)
+    assert (sim.sim_next_seq(), sim.sim_oldest(), sim.sim_backlog()) == (n + 1, 6, n - 5)
+
+
+def test_an_emptied_spool_starts_its_segment_names_over(sim):
+    _drain(sim)                         # segments 0001..0003 were written and removed
+    assert sim.sim_append(1) == 1
+    assert (sim.sim_has_file(b"/spool/seg-0001-0001.spl"),
+            sim.sim_has_file(b"/spool/seg-0001-0004.spl"), sim.sim_file_count()) == (1, 0, 1)
+
+
+def test_a_spool_that_still_has_segments_keeps_counting_names(sim):
+    # Positive twin: segment 1 is not emptied by one batch, and segment 3 is full, so the next
+    # record opens segment 0004 rather than starting over at 0001.
+    _boot(sim, 3)
+    sim.sim_pass()
+    assert sim.sim_append(1) == 1
+    assert (sim.sim_has_file(b"/spool/seg-0001-0004.spl"), sim.sim_file_count()) == (1, 4)
+
+
+def test_collecting_past_acknowledged_segments_feeds_the_watchdog(sim):
+    # A full spool (48 segments) whose watermark is past 47 of them: the boot scan keeps them
+    # (only an accepted batch prunes), so the first collect reads 48 segments, ~5.5 s of card,
+    # before it can send.
+    acked = 47 * PER_SEG
+    _boot(sim, 48, acked=acked)
+    sim.sim_pass()
+    assert (sim.sim_panicked(), sim.sim_posted_first(0), sim.sim_watermark_acked()) == (0, acked + 1, acked + 8)
+
+
+# ------------------------------------------------- the real spool_post_batch on a scripted socket
+
+def _post(sim, rsp, split_at, second_ms, close_ms):
+    code, got = ctypes.c_int(), ctypes.c_size_t()
+    ok = sim.sim_post(rsp, len(rsp), split_at, second_ms, close_ms, ctypes.byref(code), ctypes.byref(got))
+    return ok, code.value, got.value
+
+
+RECEIPT = b'{"batch_id":"nyquist-0011223344556677-1","ack_through_index":7,"pad":"' + b"x" * 300 + b'"}'
+HEAD = b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(RECEIPT)
+
+
+def test_an_accepted_post_whose_receipt_is_cut_short_is_not_acked(sim):
+    rsp = HEAD + RECEIPT
+    assert _post(sim, rsp, len(HEAD) + 100, 60_000, 50) == (0, -9, 100)
+
+
+def test_an_accepted_post_with_its_whole_receipt_is_acked(sim):
+    assert _post(sim, HEAD + RECEIPT, len(HEAD + RECEIPT), 0, 60_000) == (1, 202, len(RECEIPT))
+
+
+def test_an_accepted_post_whose_receipt_comes_in_a_later_record_is_acked(sim):
+    assert _post(sim, HEAD + RECEIPT, len(HEAD) + 10, 300, 60_000) == (1, 202, len(RECEIPT))
+
+
+def test_a_refused_post_is_not_acked_whatever_its_body(sim):
+    rsp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
+    assert _post(sim, rsp, len(rsp), 0, 60_000) == (0, 404, 9)
