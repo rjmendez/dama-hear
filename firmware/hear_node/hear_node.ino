@@ -3104,7 +3104,8 @@ static bool spool_append_event(const struct HearPushEvent *src) {
   if (!spool_backlog_records) spool_oldest_seq = spool_next_seq;
   spool_backlog_records++;
   spool_next_seq++;
-  if (spool_backlog_records >= HEAR_SPOOL_BATCH_MAX_ITEMS) spool_schedule_send(1);
+  // A new record must not move a failure backoff deadline: only a healthy spool sends early.
+  if (spool_backlog_records >= HEAR_SPOOL_BATCH_MAX_ITEMS && !spool_failures) spool_schedule_send(1);
   else if (!spool_next_send_ms) spool_schedule_send(HEAR_SPOOL_FLUSH_MS);
   return true;
 }
@@ -3297,8 +3298,12 @@ static void spool_pump() {
   }
   spool_last_code = code;
   if (!spool_apply_watermark(&plan, spool_receipt_buf, receipt_len)) {
-    logf("spool watermark apply failed after accepted send (%d)\n", code);
-    spool_schedule_send(HEAR_SPOOL_FLUSH_MS);
+    // Counted as a failure: with spool_failures at 0 a full batch skips the flush timer, and the
+    // same batch was re-POSTed on every loop pass.
+    spool_failures++;
+    logf("spool watermark apply failed after accepted send (%d) failures=%lu\n", code,
+         (unsigned long)spool_failures);
+    spool_schedule_send(spool_backoff_ms());
     return;
   }
   spool_last_ok_s = spool_last_attempt_s;
