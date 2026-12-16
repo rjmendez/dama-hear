@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-drain-code.yaml
-# apply-mode server: 500434 B serialised; 500699 B of annotations against a 262144 B cap.
+# apply-mode server: 500668 B serialised; 500933 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-drain
   annotations:
-    dama-hear/commit: '84dc921'
-    dama-hear/source-sha256: '601c3709424f7d09f54cd6ce255ec0cdf061254bf2637ec3368ab8552811fac8'
+    dama-hear/commit: '6f92990'
+    dama-hear/source-sha256: 'f1c983ea10197a1ab9c38ce5c9787f4924c2df7080faac0949fcd46b7cc7cfe2'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '500434'
+    dama-hear/serialised-bytes: '500668'
 data:
   hear__init__.py: |
     
@@ -2877,7 +2877,7 @@ data:
     import os
     import re
     import shutil
-    from typing import Any, Dict, Iterable, List, Optional, Tuple
+    from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
     
     #: 3 drops `header_rate_suspect`: one clip geometry, and old clips roll off.
     CLIP_SCHEMA_VERSION = 3
@@ -3283,19 +3283,21 @@ data:
         return sum(f["bytes"] for f in _audio_files(root))
     
     
-    def expire(root: str, max_age_s: float, now: float) -> Dict[str, Any]:
+    def expire(root: str, max_age_s: float, now: float,
+               extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, Any]:
         """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
     
         The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
         Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
         A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
-        instead of believing the tree is clean.
+        instead of believing the tree is clean. `extra(path, mtime)` true also deletes (the
+        receiver's clock-step rule in hear.ingest.audio_guard).
         """
         out: Dict[str, Any] = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0}
         out.update(sweep_tmp(root, now, older_than_s=max_age_s))
         gone: List[str] = []
         for f in _audio_files(root):
-            if now - f["mtime"] <= max_age_s:
+            if now - f["mtime"] <= max_age_s and not (extra and extra(f["path"], f["mtime"])):
                 continue
             try:
                 os.remove(f["path"])

@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 479889 B serialised; 480154 B of annotations against a 262144 B cap.
+# apply-mode server: 489553 B serialised; 489818 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '84dc921'
-    dama-hear/source-sha256: '62c8339224e963c4cabebd0ac176470aed1835eb7f062fb6813224e5334f178e'
+    dama-hear/commit: '6f92990'
+    dama-hear/source-sha256: 'b4abff87c5c41b07cd8c6ce00c8c836e46c35e2bc0994b5cb038bcb6687c59ef'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '479889'
+    dama-hear/serialised-bytes: '489553'
 data:
   hear__init__.py: |
     
@@ -425,7 +425,7 @@ data:
     import os
     import re
     import shutil
-    from typing import Any, Dict, Iterable, List, Optional, Tuple
+    from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
     
     #: 3 drops `header_rate_suspect`: one clip geometry, and old clips roll off.
     CLIP_SCHEMA_VERSION = 3
@@ -831,19 +831,21 @@ data:
         return sum(f["bytes"] for f in _audio_files(root))
     
     
-    def expire(root: str, max_age_s: float, now: float) -> Dict[str, Any]:
+    def expire(root: str, max_age_s: float, now: float,
+               extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, Any]:
         """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
     
         The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
         Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
         A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
-        instead of believing the tree is clean.
+        instead of believing the tree is clean. `extra(path, mtime)` true also deletes (the
+        receiver's clock-step rule in hear.ingest.audio_guard).
         """
         out: Dict[str, Any] = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0}
         out.update(sweep_tmp(root, now, older_than_s=max_age_s))
         gone: List[str] = []
         for f in _audio_files(root):
-            if now - f["mtime"] <= max_age_s:
+            if now - f["mtime"] <= max_age_s and not (extra and extra(f["path"], f["mtime"])):
                 continue
             try:
                 os.remove(f["path"])
@@ -2915,7 +2917,14 @@ data:
     (the speech gate is `hear.privacy.purge`). This module owns the 24 hours. It is fail-closed:
     a sweep that raised, could not delete a file, or has not run for two intervals makes
     `refusal()` return a reason, and the receiver refuses new clip uploads until a sweep succeeds.
-    `max_age_s` above 24 h is a configuration error, not a setting.
+    `max_age_s + interval_s` above 24 h is a configuration error, not a setting: a file can live
+    up to one interval past `max_age_s` before the sweep that deletes it runs.
+    
+    Clock steps. Age is judged two ways and either one deletes: wall-clock mtime age, and the
+    monotonic time since this process first saw the file. A file whose mtime is in the future (the
+    wall clock stepped back) is deleted at once. Staleness of the sweep is judged on the monotonic
+    clock only. What stays wall-clock-only: a file already on disk when the process started has its
+    monotonic age counted from that start.
     """
     from __future__ import annotations
     
@@ -2928,14 +2937,20 @@ data:
     MAX_AUDIO_AGE_S = 24 * 3600
     #: How often the background sweep runs, and so how far past `max_age_s` a file can live.
     DEFAULT_INTERVAL_S = 300.0
+    #: The longest max age the default interval allows.
+    DEFAULT_MAX_AGE_S = MAX_AUDIO_AGE_S - DEFAULT_INTERVAL_S
+    #: An mtime this far ahead of the wall clock means the clock stepped back: expire the file now.
+    FUTURE_SLACK_S = 60.0
     
     REASON_STALE = "audio_retention_unavailable"
     REASON_FULL = "audio_quota_full"
     
     
-    def expire_tree(root: str, max_age_s: float, now: float) -> Dict[str, int]:
-        """Delete every regular file under `root` whose mtime is older than `max_age_s`, then any
-        directory left empty. Symlinks are removed, never followed."""
+    def expire_tree(root: str, max_age_s: float, now: float,
+                    extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, int]:
+        """Delete every regular file under `root` whose mtime is older than `max_age_s` (or for
+        which `extra(path, mtime)` is true), then any directory left empty. Symlinks are removed,
+        never followed."""
         out = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0, "bytes_remaining": 0}
         if not os.path.isdir(root):
             return out
@@ -2946,7 +2961,7 @@ data:
                     st = os.lstat(path)
                 except FileNotFoundError:
                     continue
-                if now - st.st_mtime <= max_age_s:
+                if now - st.st_mtime <= max_age_s and not (extra and extra(path, st.st_mtime)):
                     out["bytes_remaining"] += st.st_size
                     continue
                 try:
@@ -2972,22 +2987,28 @@ data:
         `raw_trees` (upload staging, retained raw batch frames)."""
     
         def __init__(self, *, pool_root: str, raw_trees: Iterable[str],
-                     max_age_s: float = MAX_AUDIO_AGE_S,
+                     max_age_s: float = DEFAULT_MAX_AGE_S,
                      interval_s: float = DEFAULT_INTERVAL_S,
                      audio_cap_bytes: Optional[int] = None,
-                     clock: Callable[[], float] = time.time):
+                     clock: Callable[[], float] = time.time,
+                     mono: Optional[Callable[[], float]] = None):
             max_age_s = float(max_age_s)
-            if not 0 < max_age_s <= MAX_AUDIO_AGE_S:
-                raise ValueError("audio max age must be in (0, %d] seconds, got %r"
-                                 % (MAX_AUDIO_AGE_S, max_age_s))
             if not interval_s > 0:
                 raise ValueError("audio sweep interval must be positive, got %r" % (interval_s,))
+            if not 0 < max_age_s or max_age_s + float(interval_s) > MAX_AUDIO_AGE_S:
+                raise ValueError("audio max age + sweep interval must be in (0, %d] seconds, got "
+                                 "%r + %r" % (MAX_AUDIO_AGE_S, max_age_s, float(interval_s)))
             self.pool_root = os.path.abspath(pool_root)
             self.raw_trees: List[str] = [os.path.abspath(p) for p in raw_trees]
             self.max_age_s = max_age_s
             self.interval_s = float(interval_s)
             self.audio_cap_bytes = audio_cap_bytes
             self.clock = clock
+            # An injected wall clock drives both (tests); production gets the real monotonic clock.
+            self.mono = mono if mono is not None else (time.monotonic if clock is time.time
+                                                       else clock)
+            self.last_ok_mono: Optional[float] = None
+            self._seen: Dict[str, float] = {}
             self.last_ok: Optional[float] = None
             self.last_error: Optional[str] = None
             self.last: Dict[str, Any] = {}
@@ -3000,10 +3021,20 @@ data:
             from hear import clips as clip_store  # numpy closure: only a receiver that sweeps pays it
     
             now = self.clock()
+            mono_now = self.mono()
             with self._lock:
+                seen_now: set = set()
+    
+                def clock_safe_expired(path: str, mtime: float) -> bool:
+                    seen_now.add(path)
+                    first = self._seen.setdefault(path, mono_now)
+                    return mono_now - first > self.max_age_s or mtime > now + FUTURE_SLACK_S
+    
                 try:
-                    pool = clip_store.expire(self.pool_root, self.max_age_s, now)
-                    trees = [expire_tree(p, self.max_age_s, now) for p in self.raw_trees]
+                    pool = clip_store.expire(self.pool_root, self.max_age_s, now,
+                                             extra=clock_safe_expired)
+                    trees = [expire_tree(p, self.max_age_s, now, clock_safe_expired)
+                             for p in self.raw_trees]
                     failed = pool["failed"] + sum(t["failed"] for t in trees)
                     remaining = clip_store.audio_bytes(self.pool_root) + sum(
                         t["bytes_remaining"] for t in trees)
@@ -3018,17 +3049,20 @@ data:
                     "bytes_remaining": remaining,
                 }
                 self.audio_bytes = remaining
+                self._seen = {p: t for p, t in self._seen.items() if p in seen_now}
                 if failed:
                     self.last_error = "%d expired file(s) could not be deleted" % failed
                 else:
                     self.last_ok = now
+                    self.last_ok_mono = mono_now
                     self.last_error = None
                 return dict(self.last)
     
-        def refusal(self, now: Optional[float] = None) -> Optional[str]:
-            """None when a new clip may be accepted; otherwise the reason code to refuse it."""
-            now = self.clock() if now is None else now
-            if self.last_ok is None or now - self.last_ok > 2 * self.interval_s:
+        def refusal(self, mono_now: Optional[float] = None) -> Optional[str]:
+            """None when a new clip may be accepted; otherwise the reason code to refuse it.
+            Staleness is judged on the monotonic clock, so a wall-clock step cannot reopen it."""
+            mono_now = self.mono() if mono_now is None else mono_now
+            if self.last_ok_mono is None or mono_now - self.last_ok_mono > 2 * self.interval_s:
                 return REASON_STALE
             if self.audio_cap_bytes is not None and self.audio_bytes >= self.audio_cap_bytes:
                 return REASON_FULL
@@ -7277,6 +7311,7 @@ data:
                 "clip_purged_speech": 0,
                 "clip_purged_fail_closed": 0,
                 "clip_purged_speech_check_unavailable": 0,
+                "clip_refused_not_canonical": 0,
                 "clip_refused_speech_check_unavailable": 0,
                 "clip_refused_audio_retention": 0,
                 "clip_discarded_on_error": 0,
@@ -7508,6 +7543,16 @@ data:
                     clip_key=clip["clip_key"],
                     reason="already_purged",
                 )
+            scored_body, problem = _canonical_clip_wav(clip["body"])
+            if problem is not None:
+                # The speech check reads the data chunk only, as a channel mean: any body where
+                # that is not every byte after a 44-byte mono header (stereo, extra chunks, bytes
+                # after the data) could keep audio the check never heard. Never stored.
+                self.counters["clip_refused_not_canonical"] += 1
+                logger.warning("clip %s not stored: %s", clip["parts"]["basename"], problem)
+                return store.batch_store_promotion(event_id=event_id, state="purged",
+                                                   clip_key=clip["clip_key"],
+                                                   reason="clip_not_canonical_wav")
             try:
                 vad = self._load_vad()
                 unavailable = False
@@ -7518,7 +7563,7 @@ data:
                 vad = _UnavailableVad(self.vad_engine, str(exc))
                 unavailable = True
             receipt = privacy_purge.purge_wav_bytes(
-                clip["body"],
+                scored_body,
                 node=clip["node"],
                 clip=clip["parts"]["basename"],
                 vad=vad,
@@ -7565,6 +7610,46 @@ data:
                                                clip_key=clip["clip_key"], pool_path=rel)
     
     
+    #: Header rates a clip may carry: the speech check's own rates. The firmware writes
+    #: lrint(fs_timebase() * 3), and fs_timebase() is the measured acquisition rate once it has a
+    #: clean window, so its 48 kHz header drifts by a few Hz; 0.1 % covers that.
+    CLIP_RATES_NOMINAL_HZ = (48000, 16000)
+    CLIP_RATE_TOLERANCE = 0.001
+    
+    
+    def _canonical_clip_wav(body: bytes) -> tuple[bytes, Optional[str]]:
+        """(bytes to score, None) for the firmware's own clip layout, else (b"", why not).
+    
+        The layout is `wav_header()` in firmware/hear_node/hear_node.ino: a 44-byte PCM header,
+        mono, 16-bit, then `data` running to the end of the body. Only that is accepted, so the
+        samples the speech check scores are every byte that would be stored. A header rate within
+        CLIP_RATE_TOLERANCE of 48 or 16 kHz is scored at that nominal rate (the copy handed to the
+        check has the nominal rate; the stored body is unchanged)."""
+        import struct
+        if len(body) < 46:
+            return b"", "body is %d B, shorter than a header and one sample" % len(body)
+        (riff, riff_len, wave_fmt, fmt_len, fmt, channels, rate, byte_rate, align, bits, data,
+         data_len) = struct.unpack("<4sI8sIHHIIHH4sI", body[:44])
+        want = {"riff": (riff, b"RIFF"), "wave": (wave_fmt, b"WAVEfmt "), "fmt_len": (fmt_len, 16),
+                "format": (fmt, 1), "channels": (channels, 1), "bits": (bits, 16),
+                "block_align": (align, 2), "data": (data, b"data"),
+                "riff_len": (riff_len, len(body) - 8), "data_len": (data_len, len(body) - 44),
+                "byte_rate": (byte_rate, rate * 2)}
+        for name, (got, expected) in want.items():
+            if got != expected:
+                return b"", "%s is %r, the firmware writes %r" % (name, got, expected)
+        nominal = next((r for r in CLIP_RATES_NOMINAL_HZ
+                        if abs(rate - r) <= r * CLIP_RATE_TOLERANCE), None)
+        if nominal is None:
+            return b"", "rate %d Hz is not a clip rate %r" % (rate, CLIP_RATES_NOMINAL_HZ)
+        if data_len % 2:
+            return b"", "data is %d B, not whole 16-bit samples" % data_len
+        if rate == nominal:
+            return body, None
+        head = struct.pack("<II", nominal, nominal * 2)
+        return body[:24] + head + body[32:], None
+    
+    
     class _UnavailableVad:
         """Stands in for a detector that could not be loaded: every score attempt raises."""
     
@@ -7589,7 +7674,7 @@ data:
                      vad: Any = None,
                      vad_engine: str = VAD_ENGINE,
                      vad_loader: Optional[Callable[[str], Any]] = None,
-                     audio_max_age_s: float = AG.MAX_AUDIO_AGE_S,
+                     audio_max_age_s: float = AG.DEFAULT_MAX_AGE_S,
                      audio_sweep_interval_s: float = AG.DEFAULT_INTERVAL_S,
                      audio_cap_bytes: Optional[int] = None,
                      batch_audio: str = "accept",
@@ -7882,6 +7967,13 @@ data:
         def _authenticate(self, authorization: Optional[str]) -> BatchCredential:
             assert self.credential_store is not None
             return self.credential_store.authenticate(authorization)
+    
+        def preauthenticate(self, authorization: Optional[str]) -> None:
+            """Check the bearer token from the headers alone, before any body byte is read, so an
+            unauthenticated client cannot make the receiver read, buffer or retain its body.
+            With no credential store the route's own handling answers (503)."""
+            if self.credential_store is not None:
+                self.credential_store.authenticate(authorization)
     
         def _authenticate_clip(self, authorization: Optional[str]) -> BatchCredential:
             cred = self._authenticate(authorization)
@@ -8581,14 +8673,20 @@ data:
     class ReceiverServer(ThreadingHTTPServer):
         daemon_threads = True
         request_queue_size = 16
+        _BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\n"
+                 b"Connection: close\r\n\r\n")
     
         def __init__(self, server_address, handler_cls, store: HeartbeatReceiverStore,
                      durable_replay_interval_s: float = 0.0,
                      durable_replay_limit: int = DURABLE_REPLAY_LIMIT,
                      durable_prune_interval_s: float = 0.0,
-                     durable_retention_days: int = DURABLE_RETENTION_DAYS):
+                     durable_retention_days: int = DURABLE_RETENTION_DAYS,
+                     max_handlers: Optional[int] = None):
             super().__init__(server_address, handler_cls)
             self.store = store
+            # At most max_handlers connections are served at once (one thread each); the next one
+            # gets 503 and is closed instead of another thread. None keeps the old unbounded server.
+            self._slots = None if max_handlers is None else threading.BoundedSemaphore(max_handlers)
             self._replay_worker = DurableReplayWorker(
                 store, durable_replay_interval_s, durable_replay_limit, name="hear-heartbeat-replay")
             self._prune_worker = DurablePruneWorker(
@@ -8597,6 +8695,29 @@ data:
         @property
         def _replay_thread(self) -> Optional[threading.Thread]:
             return self._replay_worker.thread
+    
+        def process_request(self, request, client_address):
+            if self._slots is None:
+                return super().process_request(request, client_address)
+            if not self._slots.acquire(blocking=False):
+                try:
+                    request.sendall(self._BUSY)
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return None
+            try:
+                return super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+    
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                if self._slots is not None:
+                    self._slots.release()
     
         def server_close(self) -> None:
             self._replay_worker.stop()
@@ -8712,11 +8833,29 @@ data:
                           allow_nan=False).encode("utf-8")
     
     
+    _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+    _SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+    
+    
+    def _safe_component(value: str) -> str:
+        """One path component that cannot leave its directory: the value itself when it is plain
+        (no separator, no leading dot, no `..`), otherwise a digest of it. Every name here comes
+        from a header, a credential or a request body."""
+        if _SAFE_COMPONENT.fullmatch(value) and ".." not in value:
+            return value
+        return "h-" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    
+    
     def _retain_batch_bytes(root: str, site_id: str, device_id: str, batch_id: str,
                             raw: bytes, *, suffix: str) -> str:
         digest = hashlib.sha256(raw).hexdigest()
-        rel = os.path.join("raw", site_id, device_id, batch_id, f"{digest}-{suffix}")
+        rel = os.path.join("raw", _safe_component(site_id), _safe_component(device_id),
+                           _safe_component(batch_id), _safe_component(f"{digest}-{suffix}"))
         full = os.path.join(root, rel)
+        # The raw tree is what the 24 h sweep covers: nothing may be written outside it.
+        base = os.path.realpath(os.path.join(root, "raw"))
+        if os.path.commonpath([base, os.path.realpath(full)]) != base:
+            raise ValueError("raw retention path escapes %s" % base)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         if os.path.exists(full):
             return rel.replace(os.sep, "/")
@@ -9094,6 +9233,7 @@ data:
                                 retryable=True,
                                 headers={"Retry-After": "5"},
                             )
+                        self.preauthenticate()
                         self.require_idempotency_key()
                         if clip_complete:
                             result = batch_adapter.clip_complete(
@@ -9132,6 +9272,7 @@ data:
                                 retryable=True,
                                 headers={"Retry-After": "5"},
                             )
+                        self.preauthenticate()
                         status, body, headers = batch_adapter.ingest(
                             path=path,
                             raw=self.read_raw_body(IB.MAX_BATCH_BYTES),
@@ -9220,6 +9361,7 @@ data:
                     # init/complete. Requiring one here rejected every spec-conformant firmware chunk
                     # with 400 idempotency_key_missing (real hardware hit this; the test suite's
                     # shared request helper always sent one, so it never caught it here).
+                    self.preauthenticate()
                     self.send_adapter_response(batch_adapter.clip_chunk(
                         upload_id=chunk.group(1),
                         chunk_index=int(chunk.group(2)),
@@ -9284,6 +9426,14 @@ data:
                 except json.JSONDecodeError as exc:
                     raise RequestError("malformed JSON") from exc
     
+            def preauthenticate(self) -> None:
+                assert batch_adapter is not None
+                try:
+                    batch_adapter.preauthenticate(self.headers.get("Authorization"))
+                except ProblemDetailError:
+                    self.close_connection = True  # the body was never read: do not reuse the stream
+                    raise
+    
             def read_raw_body(self, max_body_bytes: int) -> bytes:
                 raw_len = self.headers.get("Content-Length")
                 if raw_len is None or self.headers.get("Transfer-Encoding"):
@@ -9294,6 +9444,11 @@ data:
                     raise RequestError("invalid Content-Length") from exc
                 if length < 0:
                     raise RequestError("invalid Content-Length")
+                if length > max_body_bytes:
+                    # Refused from the header: an oversized body is never read into memory.
+                    self.close_connection = True
+                    raise RequestError(
+                        f"payload too large ({length} > {max_body_bytes} bytes)", status=413)
                 try:
                     raw = self.rfile.read(length)
                 except (TimeoutError, socket.timeout) as exc:
@@ -9327,8 +9482,10 @@ data:
                 return value.strip()
     
             def request_id(self) -> str:
+                # Echoed in headers and bodies and used in a storage path: only a plain token is
+                # taken from the client, anything else gets a server id.
                 got = self.headers.get("X-Request-ID")
-                if isinstance(got, str) and got.strip():
+                if isinstance(got, str) and _REQUEST_ID.fullmatch(got.strip()):
                     return got.strip()
                 return "req_" + uuid.uuid4().hex
     
@@ -9416,7 +9573,8 @@ data:
                       durable_prune_interval_s: float = 0.0,
                       durable_retention_days: int = DURABLE_RETENTION_DAYS,
                       legacy_routes: bool = True,
-                      loopback_only: bool = False) -> ReceiverServer:
+                      loopback_only: bool = False,
+                      max_handlers: Optional[int] = None) -> ReceiverServer:
         if loopback_only and not _is_loopback(bind):
             raise ValueError("--loopback-only: refusing to bind %r; only the tunnel may reach this "
                              "receiver" % (bind,))
@@ -9436,6 +9594,7 @@ data:
             durable_replay_limit=durable_replay_limit,
             durable_prune_interval_s=durable_prune_interval_s,
             durable_retention_days=durable_retention_days,
+            max_handlers=max_handlers,
         )
     
     
@@ -9484,8 +9643,8 @@ data:
                         help="speech check gating clip storage; silero refuses clips while the "
                              "model cannot load")
         ap.add_argument("--audio-max-age-s", type=float,
-                        default=float(os.environ.get("HEAR_AUDIO_MAX_AGE_S", AG.MAX_AUDIO_AGE_S)),
-                        help="delete clip audio older than this; at most 86400")
+                        default=float(os.environ.get("HEAR_AUDIO_MAX_AGE_S", AG.DEFAULT_MAX_AGE_S)),
+                        help="delete clip audio older than this; max age + sweep interval at most 86400")
         ap.add_argument("--audio-sweep-interval-s", type=float,
                         default=float(os.environ.get("HEAR_AUDIO_SWEEP_INTERVAL_S",
                                                      AG.DEFAULT_INTERVAL_S)))
@@ -9499,6 +9658,9 @@ data:
                         help="exit (status 75) once peak RSS passes this; 0 = off")
         ap.add_argument("--loopback-only", action="store_true",
                         default=os.environ.get("HEAR_LOOPBACK_ONLY", "") == "1")
+        ap.add_argument("--max-handlers", type=int,
+                        default=int(os.environ.get("HEAR_MAX_HANDLERS", "0")),
+                        help="serve at most this many connections at once (503 beyond); 0: unbounded")
         add_durable_store_args(ap)
         return ap.parse_args(argv)
     
@@ -9560,6 +9722,7 @@ data:
             durable_retention_days=args.durable_retention_days,
             legacy_routes=legacy_routes,
             loopback_only=args.loopback_only,
+            max_handlers=args.max_handlers or None,
         )
         try:
             server.serve_forever()
