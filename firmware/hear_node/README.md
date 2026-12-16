@@ -758,7 +758,7 @@ wrong image back. Builds made without PSRAM expectations skip the check entirely
     # ⚠️use flash.py: it picks this node's FQBN. The line below is the class default (octal).
     arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PSRAM=opi \
       --output-dir .otabuild/out firmware/hear_node
-    curl -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
 
 `/ota` shows the running partition, the boot counter, and whether this image has been accepted.
 
@@ -881,7 +881,7 @@ to its own fallback AP; its AP password is printed on USB serial, never in `/log
 |---|---|
 | `GET /log` | the boot log, from a 6 kB RAM ring |
 | `POST /reboot` | restart. POST only, so a link prefetcher cannot reboot a node by looking at it |
-| `POST /update` | firmware, `curl -F firmware=@<bin>` |
+| `POST /update` | firmware, `curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@<bin>` |
 | `GET /sd?file=/scene.csv&tail=N` | any file off the card |
 | `GET /audio` | what the PSRAM ring currently holds, as JSON |
 | `GET /audio?from=<utc_us>&dur=<s>` | that window of raw PCM as a WAV |
