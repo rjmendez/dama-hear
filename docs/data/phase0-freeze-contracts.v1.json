@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "ba8d09e7c33f819ccaa8c462a56ddf6b80690d2600723f917d81f62ce3648930",
+  "baseline_hash": "b42a19a6b0ef2e4833d01b7861ab09a37cef5e80bdac7362788ec49eda3ed086",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -480,8 +480,8 @@
       },
       {
         "path": "deploy/k8s/hear-drain.yaml",
-        "sha256": "af67cf80b27831423574f9f0c1b8d3a06bb14f1ed6e987b295d0289451ed8b12",
-        "size_bytes": 19588
+        "sha256": "36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54",
+        "size_bytes": 19586
       },
       {
         "path": "deploy/k8s/hear-embed.yaml",
@@ -490,13 +490,13 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "52465afcacf4d636f5fafc47cc632a19c6bca3993e07460d190ea8841890d158",
-        "size_bytes": 7291
+        "sha256": "43aa46072a15af4f40c575912106f3ded6cc36529d50c4340a0b48ab19fe159f",
+        "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "ce333992abb710efe9baa5a8fea3c7a658349ae969d72f2bfeb0485fa0c72f8d",
-        "size_bytes": 6436
+        "sha256": "e233133f5bed2868b6e8e8d3e583b0c2a68fb2006f264c42ac129bf1fb667783",
+        "size_bytes": 6546
       },
       {
         "path": "deploy/k8s/hear-pool-backup.yaml",
@@ -1330,6 +1330,12 @@
               },
               {
                 "claim_name": null,
+                "mount_path": "/app/hear/ingest/audio_guard.py",
+                "sub_path": "hear_ingest_audio_guard.py",
+                "volume_name": "code"
+              },
+              {
+                "claim_name": null,
                 "mount_path": "/app/hear/privacy/__init__.py",
                 "sub_path": "hear_privacy__init__.py",
                 "volume_name": "code"
@@ -1554,6 +1560,12 @@
                 "claim_name": null,
                 "mount_path": "/app/hear/ingest/clipupload.py",
                 "sub_path": "hear_ingest_clipupload.py",
+                "volume_name": "code"
+              },
+              {
+                "claim_name": null,
+                "mount_path": "/app/hear/ingest/audio_guard.py",
+                "sub_path": "hear_ingest_audio_guard.py",
                 "volume_name": "code"
               },
               {
@@ -2669,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "f0bc8d1faf3dfe7084485417b0b505e0317dfc8da82c9d72b27b04a4efcdb5d7"
+    "section_hash": "c25a0a4b1ef7661661e79529d7102dadc1a00453c883e9ad347840f390225110"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",

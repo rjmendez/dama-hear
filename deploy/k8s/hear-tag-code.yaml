@@ -1,5 +1,5 @@
 # kubectl apply -f deploy/k8s/hear-tag-code.yaml
-# apply-mode client: 192235 B serialised; 192500 B of annotations against a 262144 B cap.
+# apply-mode client: 193562 B serialised; 193827 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-tag
   annotations:
-    dama-hear/commit: 'eccd7e9'
-    dama-hear/source-sha256: 'abf20f41904cad4ac8929cf1d2d2dafe12dc1933b05ee0fc917b40fa85d2e64e'
+    dama-hear/commit: '84dc921'
+    dama-hear/source-sha256: '1eaf5f698eb93c801844378a7e5ddd666b5a2e288356053e8b0a09267a60fc01'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: client
-    dama-hear/serialised-bytes: '192235'
+    dama-hear/serialised-bytes: '193562'
 data:
   hear__init__.py: |
     
@@ -696,6 +696,40 @@ data:
     
     def audio_bytes(root: str) -> int:
         return sum(f["bytes"] for f in _audio_files(root))
+    
+    
+    def expire(root: str, max_age_s: float, now: float) -> Dict[str, Any]:
+        """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
+    
+        The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
+        Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
+        A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
+        instead of believing the tree is clean.
+        """
+        out: Dict[str, Any] = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0}
+        out.update(sweep_tmp(root, now, older_than_s=max_age_s))
+        gone: List[str] = []
+        for f in _audio_files(root):
+            if now - f["mtime"] <= max_age_s:
+                continue
+            try:
+                os.remove(f["path"])
+            except FileNotFoundError:
+                continue
+            except OSError:
+                out["failed"] += 1
+                continue
+            out["files_deleted"] += 1
+            out["bytes_deleted"] += f["bytes"]
+            gone.append(f["basename"])
+        rows = []
+        for row in rows_for_basenames(root, gone).values():
+            r = dict(row)
+            r["audio_expired_at"] = now
+            rows.append(r)
+        if rows:
+            append_index(root, rows)
+        return out
     
     
     def _day_order(day: str) -> tuple:
