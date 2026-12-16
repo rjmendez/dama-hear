@@ -17,6 +17,10 @@
 # Ledger (rx.sqlite3): batch events, receipts, refusals and durable records are pruned hourly past
 # hear_rx_retention_max_age_s or hear_rx_retention_max_rows per table (oldest first), but a row
 # younger than hear_rx_retention_floor_s is never deleted: the hub reads this ledger.
+# Credentials: one row per node (scope device, bound to its device_id) plus, during the migration,
+# the old fleet token marked legacy_shared. That one is accepted only for nodes without their own
+# token; `sysrc hear_rx_shared_credential=refuse` retires it once /healthz credentials.still_on_shared
+# is empty (tools/hear_node_token.py check). docs/hear-node-push-tokens.md has the rollout.
 # Unprivileged user, core dumps off, umask 077, niced, own CPU set. Disabled unless hear_rx_enable=YES.
 
 . /etc/rc.subr
@@ -36,6 +40,7 @@ load_rc_config $name
 : ${hear_rx_state:=/var/db/hear_rx}
 : ${hear_rx_dataset:=zroot/hear_rx}
 : ${hear_rx_credentials:=/usr/local/etc/hear_rx/credentials.json}   # sha256 of the token only
+: ${hear_rx_shared_credential:=accept}                  # legacy_shared row: accept|refuse (see below)
 : ${hear_rx_service_user:=hearrx}                       # rc.subr reads ${name}_user itself: not that name
 : ${hear_rx_bind:=127.0.0.1}
 : ${hear_rx_port:=5051}
@@ -75,6 +80,8 @@ hear_rx_start() {
 		return 1
 	fi
 	[ -r "$hear_rx_credentials" ] || { echo "missing $hear_rx_credentials"; return 1; }
+	case "$hear_rx_shared_credential" in accept|refuse) ;; *)
+		echo "refused: hear_rx_shared_credential=$hear_rx_shared_credential is not accept or refuse"; return 1 ;; esac
 	model="$hear_rx_model"
 	if [ "$(sha256 -q "$model" 2>/dev/null)" != "$hear_rx_model_sha256" ]; then
 		# Not a start failure: batches still flow. The receiver finds no model and refuses every clip.
@@ -100,7 +107,7 @@ hear_rx_start() {
 		--vad-engine silero --batch-audio refuse \
 		--audio-max-age-s 86100 --audio-sweep-interval-s 300 --audio-cap-bytes "$hear_rx_audio_cap_bytes" \
 		--max-rss-mb "$hear_rx_max_rss_mb" --max-handlers 16 --socket-timeout-s 30 \
-		--batch-credentials-file "$hear_rx_credentials" \
+		--batch-credentials-file "$hear_rx_credentials" --shared-credential "$hear_rx_shared_credential" \
 		--batch-raw-dir "$hear_rx_state/raw" --pool-root "$hear_rx_state/pool" \
 		--durable-store sqlite --durable-db "$hear_rx_state/rx.sqlite3" --durable-replay-interval-s 0 \
 		--durable-prune-interval-s 3600 --durable-retention-days 14 \

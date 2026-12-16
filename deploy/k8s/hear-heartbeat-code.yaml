@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 501909 B serialised; 502174 B of annotations against a 262144 B cap.
+# apply-mode server: 501915 B serialised; 502180 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '8166e44'
-    dama-hear/source-sha256: 'f14fb75377438864d345a273ad6e9ac783288701ff39af77ea155651171b927a'
+    dama-hear/commit: 'c1c12b8'
+    dama-hear/source-sha256: '5014fe8fe1b4232332f8619d8fedb8973660c1e9fd70c07708bf802d3f7a687f'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '501909'
+    dama-hear/serialised-bytes: '501915'
 data:
   hear__init__.py: |
     
@@ -5765,7 +5765,6 @@ data:
     import hashlib
     import json
     import logging
-    import math
     import os
     from pathlib import Path
     import re
@@ -5799,8 +5798,9 @@ data:
     BATCH_CREDENTIALS_FILE = os.environ.get("HEAR_BATCH_CREDENTIALS_FILE")
     BATCH_RAW_DIR = os.environ.get("HEAR_BATCH_RAW_DIR", "/state/ingest-batch/raw")
     BATCH_POOL_ROOT = os.environ.get("HEAR_BATCH_POOL_ROOT", "/pool/corpus")
-    #: Which speech detector gates clip storage: auto (Silero, else band-energy), silero (Silero or
-    #: nothing: clips are refused while it cannot load), band_energy. See hear/privacy/purge.py.
+    #: Which speech detector gates clip storage: silero or auto (Silero or nothing: clips are refused
+    #: while it cannot load; this receiver never takes auto's band-energy fallback), or band_energy
+    #: (explicit only). Clips are judged at hear/privacy/purge.py's DEFAULT_THRESHOLD.
     VAD_ENGINE = (os.environ.get("HEAR_VAD_ENGINE", "auto") or "auto").strip().lower()
     #: How long a failed detector load is remembered before the next attempt.
     VAD_RETRY_S = 60.0
@@ -5822,13 +5822,6 @@ data:
     # keeps the phase-0 outbox's previous "grows forever" behavior for anyone not yet opted in.
     DURABLE_RETENTION_DAYS = int(os.environ.get("HEAR_DURABLE_RETENTION_DAYS", "30"))
     DURABLE_PRUNE_INTERVAL_S = float(os.environ.get("HEAR_DURABLE_PRUNE_INTERVAL_S", "3600"))
-    #: Bounded retention of the sqlite ledger regardless of cache acknowledgement (box2 runs --cache
-    #: none, where nothing is ever acknowledged). Off (0) unless set. A row younger than the floor is
-    #: never deleted, by age or by the row cap: readers of this ledger (the hub consumer) are promised
-    #: at least that much history.
-    RETENTION_MAX_AGE_S = float(os.environ.get("HEAR_RETENTION_MAX_AGE_S", "0"))
-    RETENTION_MAX_ROWS = int(os.environ.get("HEAR_RETENTION_MAX_ROWS", "0"))
-    RETENTION_FLOOR_S = float(os.environ.get("HEAR_RETENTION_FLOOR_S", str(72 * 3600)))
     # Refusal quarantine (R4). A message that fails validation used to leave nothing behind but a log
     # line, so a node whose firmware sends a shape this build rejects simply disappeared. Refusals are
     # recorded in their *own* table -- never in durable_records, never replayed, never published.
@@ -5940,6 +5933,10 @@ data:
         permissions: tuple[str, ...]
         key_id: Optional[str]
         device_id: Optional[str] = None
+        #: The one fleet-wide push token every node carried before per-node tokens. Site-scoped, so
+        #: the body names the device; see BatchCredentialStore.bind_shared for what it may still do.
+        legacy_shared: bool = False
+        supersedes_shared: bool = False
     
         @property
         def site_scoped(self) -> bool:
@@ -6364,24 +6361,10 @@ data:
                     "CREATE INDEX IF NOT EXISTS batch_promotions_state_updated "
                     "ON batch_promotions(state, updated_at, event_id)"
                 )
-                # The raw Idempotency-Key the producer sent (a node's spool key names its boot and
-                # spool sequence), so a reader can reconcile stored rows per spool sequence; the
-                # receipt's primary key is only a hash of it. Added columns, nullable: rows written
-                # before this, and an older binary rolled back onto the file, simply leave it NULL.
-                for table in ("batch_events", "batch_receipts"):
-                    cols = {row[1] for row in con.execute("PRAGMA table_info(%s)" % table)}
-                    if "idempotency_key" not in cols:
-                        con.execute("ALTER TABLE %s ADD COLUMN idempotency_key TEXT" % table)
-                con.execute("CREATE INDEX IF NOT EXISTS batch_events_received "
-                            "ON batch_events(received_at, event_id)")
-                con.execute("CREATE INDEX IF NOT EXISTS batch_events_idempotency "
-                            "ON batch_events(device_id, idempotency_key)")
-                con.execute("CREATE INDEX IF NOT EXISTS batch_receipts_created "
-                            "ON batch_receipts(created_at, idempotency_scope)")
-                con.execute("CREATE INDEX IF NOT EXISTS batch_refusals_received "
-                            "ON batch_refusals(received_at, refusal_uid)")
-                con.execute("CREATE INDEX IF NOT EXISTS durable_records_created "
-                            "ON durable_records(created_at, id)")
+                # Serves batch_devices_for_principals() (the /healthz shared-writer record) from the
+                # index alone, without reading the event rows.
+                con.execute("CREATE INDEX IF NOT EXISTS batch_events_principal_device "
+                            "ON batch_events(principal_id, device_id)")
             self._migrate_record_uids()
     
         def _migrate_record_uids(self) -> None:
@@ -6736,134 +6719,18 @@ data:
     
         def batch_store_receipt(self, *, idempotency_scope: str, request_fingerprint: str,
                                 response_status: int, response_body: str, site_id: str,
-                                principal_id: str, batch_id: str, request_id: str,
-                                idempotency_key: Optional[str] = None) -> None:
+                                principal_id: str, batch_id: str, request_id: str) -> None:
             with self._lock, self._transaction() as con:
                 con.execute(
                     """
                     INSERT OR REPLACE INTO batch_receipts
                     (idempotency_scope, request_fingerprint, response_status, response_body, site_id,
-                     principal_id, batch_id, request_id, created_at, idempotency_key)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     principal_id, batch_id, request_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (idempotency_scope, request_fingerprint, response_status, response_body,
-                     site_id, principal_id, batch_id, request_id, utc_now(), idempotency_key),
+                     site_id, principal_id, batch_id, request_id, utc_now()),
                 )
-    
-        # -- bounded retention --------------------------------------------------------------------
-        #
-        # (table, time column, key column, child tables keyed by that key). Children first: the
-        # foreign keys from batch_outbox / batch_promotions to batch_events are enforced.
-        _RETAINED = (
-            ("batch_events", "received_at", "event_id", ("batch_outbox", "batch_promotions")),
-            ("batch_receipts", "created_at", "idempotency_scope", ()),
-            ("batch_refusals", "received_at", "refusal_uid", ()),
-            ("durable_records", "created_at", "record_uid", ("cache_attempts", "cache_claims")),
-        )
-    
-        def configure_retention(self, *, max_age_s: float, max_rows: int, floor_s: float,
-                                include_unacknowledged: bool, sweep_limit: int = 5000) -> None:
-            """Turn on prune_retention(). Raises ValueError for a policy that could delete a row
-            younger than the floor, that bounds nothing, or that is not a finite number."""
-            for name, value in (("floor", floor_s), ("max age", max_age_s)):
-                if not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise ValueError("retention %s must be a finite number, got %r" % (name, value))
-            if floor_s < 3600:
-                raise ValueError("retention floor must be at least 3600 s, got %r" % (floor_s,))
-            if max_age_s and max_age_s < floor_s:
-                raise ValueError("retention max age %r s is under the floor %r s" % (max_age_s, floor_s))
-            if max_age_s <= 0 and max_rows <= 0:
-                raise ValueError("retention needs a max age or a max row count")
-            if sweep_limit < 1:
-                raise ValueError("retention sweep limit must be at least 1, got %r" % (sweep_limit,))
-            self.retention = {"max_age_s": float(max_age_s), "max_rows": int(max_rows),
-                              "floor_s": float(floor_s),
-                              "include_unacknowledged": bool(include_unacknowledged),
-                              "sweep_limit": int(sweep_limit)}
-            self._retention_last: Dict[str, Any] = {}
-    
-        def prune_retention(self, now: Optional[datetime] = None) -> Dict[str, int]:
-            """Delete rows past the max age, then the oldest rows past the row cap, per table, never
-            a row under the floor. durable_records is included only when the cache is off
-            (include_unacknowledged): otherwise prune_acknowledged() owns it.
-    
-            The wall clock is not trusted on its own. Ages are measured from min(now, the table's
-            newest stored timestamp), so a clock stepped forward cannot age the whole ledger out;
-            a table whose newest row is ahead of now (clock stepped back) is skipped for the sweep;
-            and a row inserted after any row inside the floor is kept whatever its timestamp says
-            (a row written while the clock was slow is not "old"). At most sweep_limit rows go per
-            table per sweep. Returns rows deleted per table; held_<table> counts rows the cap wanted
-            but the floor kept, skipped_<table> marks a table skipped for the clock."""
-            policy = getattr(self, "retention", None)
-            if not policy:
-                return {}
-            now_iso = _iso(now or datetime.now(timezone.utc))
-            out: Dict[str, int] = {}
-            with self._lock, self._transaction() as con:
-                for table, when, key, children in self._RETAINED:
-                    if table == "durable_records" and not policy["include_unacknowledged"]:
-                        continue
-                    newest = con.execute("SELECT MAX(%s) FROM %s" % (when, table)).fetchone()[0]
-                    if newest is None:
-                        out[table] = 0
-                        continue
-                    try:
-                        ref = _parse_utc(str(newest))
-                    except ValueError:
-                        ref = None
-                    if ref is None or str(newest) > now_iso:
-                        out[table] = 0
-                        out["skipped_" + table] = 1
-                        continue
-                    floor_cut = _iso(ref - timedelta(seconds=policy["floor_s"]))
-                    guard = con.execute("SELECT MIN(rowid) FROM %s WHERE %s >= ?" % (table, when),
-                                        (floor_cut,)).fetchone()[0]
-                    eligible = "%s < ?" % when + ("" if guard is None else " AND rowid < %d" % guard)
-                    limit = policy["sweep_limit"]
-                    doomed: list[str] = []
-                    if policy["max_age_s"] > 0:
-                        age_cut = _iso(ref - timedelta(seconds=policy["max_age_s"]))
-                        doomed += [r[0] for r in con.execute(
-                            "SELECT %s FROM %s WHERE %s AND %s < ? ORDER BY %s, %s LIMIT ?"
-                            % (key, table, eligible, when, when, key),
-                            (floor_cut, age_cut, limit))]
-                    held = 0
-                    if policy["max_rows"] > 0 and len(doomed) < limit:
-                        total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
-                        excess = total - len(doomed) - policy["max_rows"]
-                        if excess > 0:
-                            gone = set(doomed)
-                            extra = [r[0] for r in con.execute(
-                                "SELECT %s FROM %s WHERE %s ORDER BY %s, %s LIMIT ?"
-                                % (key, table, eligible, when, key),
-                                (floor_cut, excess + len(gone)))
-                                if r[0] not in gone][:excess]
-                            held = excess - len(extra)
-                            doomed += extra[:limit - len(doomed)]
-                    for start in range(0, len(doomed), 500):
-                        part = doomed[start:start + 500]
-                        marks = ",".join("?" for _ in part)
-                        for child in children:
-                            con.execute("DELETE FROM %s WHERE %s IN (%s)" % (child, key, marks), part)
-                        con.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, key, marks), part)
-                    out[table] = len(doomed)
-                    if held:
-                        out["held_" + table] = held
-            self._retention_last = {"at": now_iso, **out}
-            return out
-    
-        def retention_health(self) -> Dict[str, Any]:
-            policy = getattr(self, "retention", None)
-            if not policy:
-                return {"enabled": False}
-            with self._lock, self._reading() as con:
-                rows = {}
-                for table, when, _key, _children in self._RETAINED:
-                    count, oldest = con.execute(
-                        "SELECT COUNT(*), MIN(%s) FROM %s" % (when, table)).fetchone()
-                    rows[table] = {"rows": int(count), "oldest": oldest}
-            return {"enabled": True, **policy, "tables": rows,
-                    "last_prune": dict(getattr(self, "_retention_last", {}))}
     
         def batch_lookup_promotion(self, event_id: str) -> Optional[StoredBatchPromotion]:
             with self._lock, self._reading() as con:
@@ -6927,24 +6794,32 @@ data:
                 con.execute("UPDATE batch_events SET envelope_json = ? WHERE event_id = ?",
                             (envelope_json, event_id))
     
+        def batch_devices_for_principals(self, principals: Sequence[str]) -> list[str]:
+            if not principals:
+                return []
+            marks = ",".join("?" for _ in principals)
+            with self._lock, self._reading() as con:
+                return [str(r[0]) for r in con.execute(
+                    "SELECT DISTINCT device_id FROM batch_events WHERE principal_id IN (%s) "
+                    "ORDER BY device_id" % marks, list(principals))]
+    
         def batch_persist_event(self, event_id: str, site_id: str, device_id: str, source: str,
                                 kind: str, observed_at: Optional[str], received_at: str,
                                 dispatchable: bool, raw_ref: Optional[str], envelope_json: str,
                                 batch_id: str, item_index: int, principal_id: str,
-                                credential_scope: str, key_id: Optional[str],
-                                idempotency_key: Optional[str] = None) -> bool:
+                                credential_scope: str, key_id: Optional[str]) -> bool:
             with self._lock, self._transaction() as con:
                 cur = con.execute(
                     """
                     INSERT OR IGNORE INTO batch_events
                     (event_id, site_id, device_id, source, kind, observed_at, received_at,
                      dispatchable, raw_ref, envelope_json, batch_id, item_index, principal_id,
-                     credential_scope, key_id, idempotency_key)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     credential_scope, key_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (event_id, site_id, device_id, source, kind, observed_at, received_at,
                      1 if dispatchable else 0, raw_ref, envelope_json, batch_id, int(item_index),
-                     principal_id, credential_scope, key_id, idempotency_key),
+                     principal_id, credential_scope, key_id),
                 )
                 duplicate = cur.rowcount == 0
                 if not duplicate:
@@ -7368,14 +7243,89 @@ data:
             }
     
     
-    class BatchCredentialStore:
-        """Bearer-token lookup by token hash. The file contains hashes, never cleartext tokens."""
+    SHARED_RECORD_TTL_S = 60.0
+    SHARED_CREDENTIAL_MODES = ("accept", "refuse")
+    SHARED_CREDENTIAL_MODE = (os.environ.get("HEAR_SHARED_CREDENTIAL", "accept") or "accept").strip()
     
-        def __init__(self, credentials: Sequence[tuple[str, BatchCredential]]):
+    
+    class BatchCredentialStore:
+        """Bearer-token lookup by token hash. The file contains hashes, never cleartext tokens.
+    
+        Per-node migration. A row with `"legacy_shared": true` is the old fleet-wide push token. While
+        `shared_mode` is accept it still works for every device except one whose `scope: device` row
+        says `"supersedes_shared": true` (403 credential_superseded). That flag is set only once the
+        node itself holds its own token, so adding a node's row never cuts the node off: until then
+        both its own token and the shared one write as it. A node's own token writes as nothing else.
+        `shared_mode` refuse retires the shared token outright (403 credential_retired), checked from
+        the headers before any body byte is read. Which credential each device last used is kept in
+        memory and shown on /healthz, so the switch is made when no device still uses the shared one.
+        """
+    
+        def __init__(self, credentials: Sequence[tuple[str, BatchCredential]],
+                     *, shared_mode: str = "accept",
+                     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+            if shared_mode not in SHARED_CREDENTIAL_MODES:
+                raise ValueError("shared credential mode must be accept or refuse, got %r"
+                                 % (shared_mode,))
             self._by_hash = dict(credentials)
+            self.shared_mode = shared_mode
+            self.enrolled_devices = frozenset(
+                c.device_id for c in self._by_hash.values() if c.scope == "device" and c.device_id)
+            self.shared_retired_for = frozenset(
+                c.device_id for c in self._by_hash.values()
+                if c.scope == "device" and c.device_id and c.supersedes_shared)
+            self._clock = clock
+            self._lock = threading.Lock()
+            self._last_use: Dict[str, Dict[str, str]] = {}
+    
+        def bind_shared(self, cred: BatchCredential, device_id: Any) -> Optional[str]:
+            """The device a legacy shared credential is writing as, or None for any other credential.
+    
+            Raises 403 credential_superseded when that device's row supersedes the shared token: from
+            then on only its own token can write as it. A body that names no usable device id binds nothing and the
+            route's own validation refuses it."""
+            if not cred.legacy_shared:
+                return None
+            if not isinstance(device_id, str) or not device_id.strip():
+                # Never fall through to site scope: unbound, the shared token could write items as
+                # any device, a superseded one included.
+                raise ProblemDetailError(
+                    status=422, code="device_id_required",
+                    detail="the shared token must name the one device it writes as")
+            if device_id in self.shared_retired_for:
+                raise ProblemDetailError(
+                    status=403, code="credential_superseded",
+                    detail="this device has its own push token; the shared token may not write as it")
+            return device_id
+    
+        def legacy_principals(self) -> list[str]:
+            return sorted({c.principal_id for c in self._by_hash.values() if c.legacy_shared})
+    
+        def note_use(self, cred: BatchCredential, device_id: Any) -> None:
+            """Remember which kind of credential a device last wrote with (shown on /healthz)."""
+            if not isinstance(device_id, str) or not device_id:
+                return
+            kind = "shared" if cred.legacy_shared else cred.scope
+            with self._lock:
+                if device_id not in self._last_use and len(self._last_use) >= 4096:
+                    return
+                self._last_use[device_id] = {"credential": kind,
+                                             "at": self._clock().strftime("%Y-%m-%dT%H:%M:%SZ")}
+    
+        def health(self) -> Dict[str, Any]:
+            with self._lock:
+                last = {k: dict(v) for k, v in sorted(self._last_use.items())}
+            return {
+                "shared_mode": self.shared_mode,
+                "shared_configured": any(c.legacy_shared for c in self._by_hash.values()),
+                "enrolled_devices": sorted(self.enrolled_devices),
+                "shared_retired_for": sorted(self.shared_retired_for),
+                "still_on_shared": sorted(d for d, v in last.items() if v["credential"] == "shared"),
+                "last_use": last,
+            }
     
         @classmethod
-        def from_file(cls, path: str) -> "BatchCredentialStore":
+        def from_file(cls, path: str, *, shared_mode: str = "accept") -> "BatchCredentialStore":
             if not path or not path.strip():
                 raise ValueError("HEAR_BATCH_CREDENTIALS_FILE must be set for batch ingest")
             body = Path(path).read_text(encoding="utf-8")
@@ -7384,6 +7334,8 @@ data:
             if not isinstance(rows, list) or not rows:
                 raise ValueError("batch credential store must be a non-empty credentials array")
             out: list[tuple[str, BatchCredential]] = []
+            seen: Dict[str, int] = {}
+            devices: Dict[str, int] = {}
             for idx, row in enumerate(rows):
                 if not isinstance(row, dict):
                     raise ValueError(f"credential {idx} must be an object")
@@ -7401,6 +7353,25 @@ data:
                     device_id = device_id.strip()
                 else:
                     device_id = None
+                legacy_shared = row.get("legacy_shared", False)
+                if not isinstance(legacy_shared, bool):
+                    raise ValueError(f"credential {idx} legacy_shared must be true or false")
+                if legacy_shared and scope != "site":
+                    raise ValueError(f"credential {idx} legacy_shared requires scope site")
+                supersedes_shared = row.get("supersedes_shared", False)
+                if not isinstance(supersedes_shared, bool):
+                    raise ValueError(f"credential {idx} supersedes_shared must be true or false")
+                if supersedes_shared and scope != "device":
+                    raise ValueError(f"credential {idx} supersedes_shared requires scope device")
+                if token_sha256 in seen:
+                    raise ValueError(f"credential {idx} repeats the token of credential "
+                                     f"{seen[token_sha256]}")
+                seen[token_sha256] = idx
+                if device_id is not None:
+                    if device_id in devices:
+                        raise ValueError(f"credential {idx} device {device_id} already has a token "
+                                         f"(credential {devices[device_id]})")
+                    devices[device_id] = idx
                 cred = BatchCredential(
                     principal_id=principal_id,
                     site_id=site_id,
@@ -7408,9 +7379,11 @@ data:
                     permissions=tuple(perms),
                     key_id=row.get("key_id") if isinstance(row.get("key_id"), str) else None,
                     device_id=device_id,
+                    legacy_shared=legacy_shared,
+                    supersedes_shared=supersedes_shared,
                 )
                 out.append((token_sha256, cred))
-            return cls(out)
+            return cls(out, shared_mode=shared_mode)
     
         def authenticate(self, authorization: Optional[str]) -> BatchCredential:
             if not isinstance(authorization, str) or not authorization.strip():
@@ -7425,6 +7398,9 @@ data:
             if cred is None:
                 raise ProblemDetailError(status=401, code="credential_missing",
                                          detail="credential is missing, invalid or expired")
+            if cred.legacy_shared and self.shared_mode == "refuse":
+                raise ProblemDetailError(status=403, code="credential_retired",
+                                         detail="the shared push token is retired; use this node's own")
             if not cred.can_ingest:
                 raise ProblemDetailError(status=403, code="forbidden",
                                          detail="credential lacks ingest:write")
@@ -7480,7 +7456,16 @@ data:
                     vad = self._vad_loader(self.vad_engine)
                 else:
                     _clip_store, _node_identity, privacy_purge = self._modules()
-                    vad = privacy_purge.load_vad(self.vad_engine)
+                    # The threshold is hear/privacy's, passed explicitly so this receiver judges
+                    # clips at the one number the privacy module defines, whatever engine loads.
+                    vad = privacy_purge.load_vad(self.vad_engine,
+                                                 threshold=privacy_purge.DEFAULT_THRESHOLD)
+                if self.vad_engine == "auto" and \
+                        not str(getattr(vad, "name", "")).startswith("silero"):
+                    # `auto` in hear/privacy falls back to the band-energy scorer when Silero is
+                    # missing. A receiver that keeps audio must not: no Silero, no clips.
+                    raise BatchPromotionError("auto resolved to %s, not Silero"
+                                              % (getattr(vad, "name", None),))
             except Exception as exc:
                 self._vad_error = "%s: %s" % (type(exc).__name__, exc)
                 self._vad_failed_at = self._clock()
@@ -7501,6 +7486,7 @@ data:
         def speech_check_health(self) -> Dict[str, Any]:
             return {"engine_requested": self.vad_engine,
                     "engine": getattr(self._vad, "name", None),
+                    "threshold": getattr(self._vad, "threshold", None),
                     "error": self._vad_error}
     
         @staticmethod
@@ -7821,8 +7807,11 @@ data:
                      audio_sweep_interval_s: float = AG.DEFAULT_INTERVAL_S,
                      audio_cap_bytes: Optional[int] = None,
                      batch_audio: str = "accept",
-                     retention_clock: Callable[[], float] = time.time):
+                     retention_clock: Callable[[], float] = time.time,
+                     health_clock: Callable[[], float] = time.monotonic):
             self.durable_store = durable_store
+            self._health_clock = health_clock
+            self._shared_record: Optional[tuple[float, list[str]]] = None
             self.credential_store = credential_store
             self.raw_root = os.path.abspath(raw_root)
             self.promoter = BatchClipPromoter(pool_root=pool_root, vad=vad, vad_engine=vad_engine,
@@ -7857,12 +7846,14 @@ data:
                         adapter_name: str = BATCH_ADAPTER_NAME,
                         adapter_version: str = BATCH_ADAPTER_VERSION,
                         metrics: Optional[IO.IngestMetrics] = None,
+                        shared_credential: str = SHARED_CREDENTIAL_MODE,
                         **guards: Any) -> "BatchIngestAdapter":
             load_error = None
             creds = None
             try:
                 if credentials_file:
-                    creds = BatchCredentialStore.from_file(credentials_file)
+                    creds = BatchCredentialStore.from_file(credentials_file,
+                                                           shared_mode=shared_credential)
                 else:
                     load_error = "HEAR_BATCH_CREDENTIALS_FILE is not configured"
             except Exception as exc:
@@ -8009,11 +8000,29 @@ data:
                 raise ProblemDetailError(status=422, code="audio_not_accepted",
                                          detail="batch items may not carry audio; use the clip route")
     
+            frame_device = frame.get("device_id") if isinstance(frame, dict) else None
+            try:
+                bound_device = self._bind_shared(cred, frame_device)
+            except ProblemDetailError as exc:
+                store.batch_record_frame_refusal(
+                    raw=raw, reasons=[exc.code], source="batch-http",
+                    adapter=self.adapter_name, received_at=received_at,
+                    batch_id=frame.get("batch_id") if isinstance(frame, dict) else None,
+                    raw_ref=frame_raw_ref, site_id=cred.site_id, device_id=None,
+                    principal_id=cred.principal_id, credential_scope=cred.scope,
+                    key_id=cred.key_id, request_id=request_id)
+                self.metrics.observe_frame_refusal(
+                    [exc.code], frame=frame, raw_body_bytes=len(raw), received_at=received_at,
+                    site=cred.site_id, source="batch-http", adapter=self.adapter_name)
+                raise
+            # A shared credential writes as the one (not yet re-provisioned) device its frame
+            # names, and every item must name that device too: it is a device credential for the
+            # length of this request, never a site-wide one.
             validated = IB.validate_batch(
                 frame,
-                credential_device_id=cred.device_id,
+                credential_device_id=cred.device_id or bound_device,
                 credential_site_id=cred.site_id,
-                site_scoped=cred.site_scoped,
+                site_scoped=cred.site_scoped and bound_device is None,
             )
             if not validated.ok:
                 code = _frame_error_status(validated.reasons)
@@ -8041,6 +8050,7 @@ data:
                                   for row in validated.errors if row.get("path")],
                 )
     
+            self._note_use(cred, frame_device)
             results = self._persist_items(
                 store=store,
                 frame=frame,
@@ -8049,7 +8059,7 @@ data:
                 cred=cred,
                 received_at=received_at,
                 request_id=request_id,
-                idempotency_key=idempotency_key,
+                identity=cred.device_id or bound_device,
             )
             try:
                 self._promote_results(
@@ -8094,7 +8104,6 @@ data:
                 principal_id=cred.principal_id,
                 batch_id=str(frame.get("batch_id")),
                 request_id=request_id,
-                idempotency_key=idempotency_key,
             )
             return 200, body, {"Content-Type": IB.RECEIPT_MEDIA_TYPE, "X-Request-ID": request_id}
     
@@ -8112,6 +8121,30 @@ data:
         def _authenticate(self, authorization: Optional[str]) -> BatchCredential:
             assert self.credential_store is not None
             return self.credential_store.authenticate(authorization)
+    
+        def _bind_shared(self, cred: BatchCredential, device_id: Any) -> Optional[str]:
+            assert self.credential_store is not None
+            return self.credential_store.bind_shared(cred, device_id)
+    
+        def _note_use(self, cred: BatchCredential, device_id: Any) -> None:
+            if self.credential_store is not None:
+                self.credential_store.note_use(cred, cred.device_id or device_id)
+    
+        def credentials_health(self) -> Dict[str, Any]:
+            if self.credential_store is None:
+                return {"error": self.load_error or "credential store unavailable"}
+            health = self.credential_store.health()
+            # Durable, unlike last_use: every device the ledger holds events from under a shared
+            # credential, so a node that has been silent since the last restart still counts.
+            # /healthz is unauthenticated: the ledger is read at most once a minute, from an index.
+            now = self._health_clock()
+            cached = self._shared_record
+            if cached is None or now - cached[0] >= SHARED_RECORD_TTL_S or now < cached[0]:
+                cached = (now, self.durable_store.batch_devices_for_principals(
+                    self.credential_store.legacy_principals()))
+                self._shared_record = cached
+            health["shared_devices_on_record"] = list(cached[1])
+            return health
     
         def preauthenticate(self, authorization: Optional[str]) -> None:
             """Check the bearer token from the headers alone, before any body byte is read, so an
@@ -8201,10 +8234,12 @@ data:
             if not isinstance(body, Mapping):
                 raise ProblemDetailError(status=400, code="not_an_object",
                                          detail="clip init body must be a JSON object")
+            self._bind_shared(cred, body.get("device_id"))
             credential_device_id = str(body.get("device_id")) if cred.site_scoped else cred.device_id
             reason = CU.validate_init(body, credential_device_id=credential_device_id)
             if reason is not None:
                 raise ProblemDetailError(status=422, code=reason, detail="clip init was refused")
+            self._note_use(cred, body.get("device_id"))
             upload_id = str(body["upload_id"])
             gate = self._clip_gate_refusal()
             if gate is not None:
@@ -8492,8 +8527,7 @@ data:
         def _persist_items(self, *, store: "SqliteDurableRecordStore", frame: Mapping[str, Any],
                            raw_messages: Sequence[Any], provisional: Sequence[IB.ItemResult],
                            cred: BatchCredential, received_at: str,
-                           request_id: str,
-                           idempotency_key: Optional[str] = None) -> list[IB.ItemResult]:
+                           request_id: str, identity: Optional[str] = None) -> list[IB.ItemResult]:
             results: list[IB.ItemResult] = []
             batch_id = str(frame.get("batch_id"))
             for seed, item in zip(provisional, raw_messages):
@@ -8505,7 +8539,7 @@ data:
                     results.append(self._persist_translated_item(
                         store=store, frame=frame, item=item, seed=seed, cred=cred,
                         received_at=received_at, raw_ref=item_raw_ref, request_id=request_id,
-                        idempotency_key=idempotency_key))
+                        identity=identity))
                     continue
                 if seed.status == "refused":
                     refused = IB.ItemResult(seed.index, "refused", event_id=None,
@@ -8530,7 +8564,7 @@ data:
                         str(envelope.get("source")), str(envelope.get("kind")),
                         envelope.get("observed_at"), received_at, accepted.dispatchable,
                         item_raw_ref, encode_json(envelope), batch_id, seed.index,
-                        cred.principal_id, cred.scope, cred.key_id, idempotency_key=idempotency_key)
+                        cred.principal_id, cred.scope, cred.key_id)
                 except sqlite3.Error:
                     results.append(IB.ItemResult(seed.index, "deferred",
                                                  reasons=["durable_store_unavailable"],
@@ -8681,7 +8715,7 @@ data:
                                      frame: Mapping[str, Any], item: Any, seed: IB.ItemResult,
                                      cred: BatchCredential, received_at: str, raw_ref: str,
                                      request_id: str,
-                                     idempotency_key: Optional[str] = None) -> IB.ItemResult:
+                                     identity: Optional[str] = None) -> IB.ItemResult:
             try:
                 envelope = translate_legacy_batch_item(
                     item, frame=frame, credential=cred, received_at=received_at,
@@ -8700,8 +8734,13 @@ data:
                     request_id=request_id)
                 return refused
             verdict = EV.validate(envelope, require_event_id_match=True)
-            if not verdict.ok:
-                refused = IB.resolve_translation(seed, status="refused", reasons=verdict.reasons,
+            reasons = list(verdict.reasons)
+            if identity is not None and envelope.get("device_id") != identity:
+                # A legacy item names its own device. Bound to a device credential (its own token,
+                # or the shared one for the length of one frame), it may name only that device.
+                reasons.append("item_identity_mismatch")
+            if reasons:
+                refused = IB.resolve_translation(seed, status="refused", reasons=reasons,
                                                  raw_ref=raw_ref)
                 store.batch_record_item_refusal(
                     raw=_json_bytes(item), reasons=refused.reasons, source="batch-http",
@@ -8720,7 +8759,7 @@ data:
                     str(envelope.get("source")), str(envelope.get("kind")),
                     envelope.get("observed_at"), received_at, result.dispatchable, raw_ref,
                     encode_json(envelope), str(frame.get("batch_id")), seed.index,
-                    cred.principal_id, cred.scope, cred.key_id, idempotency_key=idempotency_key)
+                    cred.principal_id, cred.scope, cred.key_id)
             except sqlite3.Error:
                 return IB.resolve_translation(seed, status="deferred",
                                               reasons=["durable_store_unavailable"],
@@ -8804,11 +8843,6 @@ data:
                     if refused:
                         logger.info("pruned %d quarantined refusal(s) older than %dd",
                                     refused, self.retention_days)
-                    prune_retention = getattr(self.store.durable_store, "prune_retention", None)
-                    if prune_retention is not None:
-                        kept = prune_retention()
-                        if any(kept.values()):
-                            logger.info("bounded retention: %s", kept)
                 except Exception:
                     logger.exception("background durable prune attempt failed")
     
@@ -8889,11 +8923,6 @@ data:
         return when.isoformat(timespec="seconds").replace("+00:00", "Z")
     
     
-    def _parse_utc(value: str) -> datetime:
-        """Inverse of _iso(). Raises ValueError for anything else."""
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    
-    
     def encode_json(data: Mapping[str, Any]) -> str:
         return json.dumps(data, separators=(",", ":"), sort_keys=True)
     
@@ -8951,15 +8980,6 @@ data:
         ap.add_argument("--durable-prune-interval-s", type=float, default=DURABLE_PRUNE_INTERVAL_S,
                         help="seconds between background prune sweeps of acknowledged durable "
                              "records; <= 0 disables the background worker")
-        ap.add_argument("--retention-max-age-s", type=float, default=RETENTION_MAX_AGE_S,
-                        help="sqlite ledger: delete batch events, receipts, refusals (and, with "
-                             "--cache none, durable records) older than this; 0 = no age bound")
-        ap.add_argument("--retention-max-rows", type=int, default=RETENTION_MAX_ROWS,
-                        help="sqlite ledger: keep at most this many rows per table, oldest deleted "
-                             "first; 0 = no row bound")
-        ap.add_argument("--retention-floor-s", type=float, default=RETENTION_FLOOR_S,
-                        help="never delete a row younger than this, whatever the bounds say "
-                             "(readers of the ledger rely on it); at least 3600")
     
     
     def make_durable_store(kind: str = DURABLE_STORE,
@@ -9384,11 +9404,9 @@ data:
                     "durable_store": snapshot["durable_store"],
                     "refusals": snapshot["refusals"],
                 }
-                retention_health = getattr(store.durable_store, "retention_health", None)
-                if retention_health is not None:
-                    health["retention"] = retention_health()
                 if batch_adapter is not None:
                     health["privacy"] = batch_adapter.privacy_health()
+                    health["credentials"] = batch_adapter.credentials_health()
                 self.send_json(health)
     
             def do_POST(self) -> None:
@@ -9826,6 +9844,10 @@ data:
                         help="refuse new clips while stored audio is at or above this")
         ap.add_argument("--batch-audio", choices=("accept", "refuse"),
                         default=os.environ.get("HEAR_BATCH_AUDIO", "accept"))
+        ap.add_argument("--shared-credential", choices=SHARED_CREDENTIAL_MODES,
+                        default=SHARED_CREDENTIAL_MODE,
+                        help="the legacy_shared push token: accept (only for devices without their "
+                             "own token) or refuse (retired)")
         ap.add_argument("--max-rss-mb", type=int,
                         default=int(os.environ.get("HEAR_MAX_RSS_MB", "0")),
                         help="exit (status 75) once peak RSS passes this; 0 = off")
@@ -9855,17 +9877,6 @@ data:
             redis_target=target,
             durable_store=make_durable_store(args.durable_store, args.durable_db),
         )
-        if args.retention_max_age_s > 0 or args.retention_max_rows > 0:
-            if not isinstance(store.durable_store, SqliteDurableRecordStore):
-                raise SystemExit("--retention-* needs --durable-store sqlite")
-            # With --cache none nothing is ever cache-acknowledged, so prune_acknowledged() never
-            # reclaims a durable record: the bounded retention covers them too.
-            store.durable_store.configure_retention(
-                max_age_s=args.retention_max_age_s, max_rows=args.retention_max_rows,
-                floor_s=args.retention_floor_s, include_unacknowledged=not legacy_routes)
-            if args.durable_prune_interval_s <= 0 or args.durable_retention_days <= 0:
-                raise SystemExit("--retention-* runs on the prune worker: set "
-                                 "--durable-prune-interval-s and --durable-retention-days above 0")
         replay = (store.replay_pending(limit=args.durable_replay_limit) if legacy_routes
                   else {"attempted": 0, "failed": 0})
         batch_adapter = BatchIngestAdapter.from_config(
@@ -9873,7 +9884,8 @@ data:
             pool_root=args.pool_root, adapter_version=BATCH_ADAPTER_VERSION,
             vad_engine=args.vad_engine, audio_max_age_s=args.audio_max_age_s,
             audio_sweep_interval_s=args.audio_sweep_interval_s,
-            audio_cap_bytes=args.audio_cap_bytes, batch_audio=args.batch_audio)
+            audio_cap_bytes=args.audio_cap_bytes, batch_audio=args.batch_audio,
+            shared_credential=args.shared_credential)
         batch_adapter.retention.start()
         speech_error = batch_adapter.promoter.speech_check_error()
         print("[hear-heartbeat] speech check engine=%s %s"
