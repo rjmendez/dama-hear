@@ -42,7 +42,7 @@ spec:
         # Forces a new ReplicaSet (Recreate: a full pod restart) whenever
         # hear-heartbeat-code.yaml's content changes. The code file below is mounted
         # with subPath, which kubelet's ConfigMap sync does not live-update.
-        checksum/hear-heartbeat-code: '8c7e854be3c4c48b1917be44508ba3dce7d9887bc4c1d219c757375c1fba15a6'
+        checksum/hear-heartbeat-code: 'dd5e9a65f63315c9e084810a62e722ec3025bbc715222a25868c2f8129c59d72'
         prometheus.io/scrape: "true"
         prometheus.io/path: /metrics
         prometheus.io/port: "5051"

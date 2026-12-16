@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-mqtt-bridge-code.yaml
-# apply-mode server: 401397 B serialised; 401662 B of annotations against a 262144 B cap.
+# apply-mode server: 397608 B serialised; 397873 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: '1844080'
-    dama-hear/source-sha256: '835154ff4e70a85ea261840bbebc71c35e4864aa28c8165cee61593de689cc2e'
+    dama-hear/commit: '5a3b362'
+    dama-hear/source-sha256: '1a0167a9a40799695ec98013a08d107c2877073485332f87d57b5bb68f2eb18c'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '401397'
+    dama-hear/serialised-bytes: '397608'
 data:
   hear__init__.py: |
     
@@ -3156,7 +3156,6 @@ data:
     import hashlib
     import json
     import logging
-    import math
     import os
     from pathlib import Path
     import re
@@ -3215,12 +3214,11 @@ data:
     DURABLE_RETENTION_DAYS = int(os.environ.get("HEAR_DURABLE_RETENTION_DAYS", "30"))
     DURABLE_PRUNE_INTERVAL_S = float(os.environ.get("HEAR_DURABLE_PRUNE_INTERVAL_S", "3600"))
     #: Bounded retention of the sqlite ledger regardless of cache acknowledgement (box2 runs --cache
-    #: none, where nothing is ever acknowledged). Off (0) unless set. A row younger than the floor is
-    #: never deleted, by age or by the row cap: readers of this ledger (the hub consumer) are promised
-    #: at least that much history.
-    RETENTION_MAX_AGE_S = float(os.environ.get("HEAR_RETENTION_MAX_AGE_S", "0"))
-    RETENTION_MAX_ROWS = int(os.environ.get("HEAR_RETENTION_MAX_ROWS", "0"))
-    RETENTION_FLOOR_S = float(os.environ.get("HEAR_RETENTION_FLOOR_S", str(72 * 3600)))
+    #: none, where nothing is ever acknowledged): keep the newest N rows of each table by insertion
+    #: order, "table=N,..."; empty = off. No timestamp is consulted, so no clock can change what goes.
+    RETENTION_KEEP = os.environ.get("HEAR_RETENTION_KEEP", "")
+    #: Smallest N accepted for any table: a typo cannot empty the ledger the hub reads.
+    RETENTION_KEEP_MIN = 1000
     # Refusal quarantine (R4). A message that fails validation used to leave nothing behind but a log
     # line, so a node whose firmware sends a shape this build rejects simply disappeared. Refusals are
     # recorded in their *own* table -- never in durable_records, never replayed, never published.
@@ -4161,144 +4159,84 @@ data:
             ("durable_records", "created_at", "record_uid", ("cache_attempts", "cache_claims")),
         )
     
-        def configure_retention(self, *, max_age_s: float, max_rows: int, floor_s: float,
-                                include_unacknowledged: bool, sweep_limit: int = 5000,
-                                max_batches: int = 50) -> None:
-            """Turn on prune_retention(). Raises ValueError for a policy that could delete a row
-            younger than the floor, that bounds nothing, or that is not a finite number."""
-            for name, value in (("floor", floor_s), ("max age", max_age_s)):
-                if not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise ValueError("retention %s must be a finite number, got %r" % (name, value))
-            if floor_s < 3600:
-                raise ValueError("retention floor must be at least 3600 s, got %r" % (floor_s,))
-            if max_age_s and max_age_s < floor_s:
-                raise ValueError("retention max age %r s is under the floor %r s" % (max_age_s, floor_s))
-            if max_age_s <= 0 and max_rows <= 0:
-                raise ValueError("retention needs a max age or a max row count")
+        def configure_retention(self, *, keep: Mapping[str, int], include_unacknowledged: bool,
+                                sweep_limit: int = 5000, max_batches: int = 50) -> None:
+            """Turn on prune_retention(): keep the newest keep[table] rows of each table. Raises
+            ValueError for an unknown table, an N under RETENTION_KEEP_MIN, or bad batch sizes."""
+            known = {t[0] for t in self._RETAINED}
+            unknown = sorted(set(keep) - known)
+            if unknown:
+                raise ValueError("retention names unknown table(s) %s; known: %s"
+                                 % (", ".join(unknown), ", ".join(sorted(known))))
+            if not keep:
+                raise ValueError("retention needs at least one table=N")
+            for table, n in keep.items():
+                if isinstance(n, bool) or not isinstance(n, int) or n < RETENTION_KEEP_MIN:
+                    raise ValueError("retention keep for %s must be an integer >= %d, got %r"
+                                     % (table, RETENTION_KEEP_MIN, n))
             if sweep_limit < 1:
                 raise ValueError("retention sweep limit must be at least 1, got %r" % (sweep_limit,))
             if max_batches < 1:
                 raise ValueError("retention max batches must be at least 1, got %r" % (max_batches,))
-            self.retention = {"max_age_s": float(max_age_s), "max_rows": int(max_rows),
-                              "floor_s": float(floor_s),
+            self.retention = {"keep": dict(sorted(keep.items())),
                               "include_unacknowledged": bool(include_unacknowledged),
                               "sweep_limit": int(sweep_limit), "max_batches": int(max_batches)}
             self._retention_last: Dict[str, Any] = {}
     
-        _HWM_KEY = "retention_hwm:"
-    
-        def prune_retention(self, now: Optional[datetime] = None) -> Dict[str, int]:
-            """Delete rows past the max age, then the oldest rows past the row cap, per table, never
-            a row under the floor. durable_records is included only when the cache is off
-            (include_unacknowledged): otherwise prune_acknowledged() owns it.
-    
-            The wall clock is not trusted on its own:
-            - ages are measured from ref = min(now, the table's newest stored timestamp); a table
-              whose newest row is ahead of now (clock stepped back) is skipped (skipped_<table>);
-            - ref may not run more than the floor ahead of the last sweep's high-water mark (kept in
-              durable_meta, so it survives restarts). If it does, the clock jumped forward and the
-              rows written before the jump would all look old: the table is skipped and flagged
-              (clock_jump_<table>) until the first row beyond the jump is itself a floor old by the
-              new clock -- by then every pre-jump row is at least a floor old in real time;
-            - a row inserted after any row inside the floor is never deleted, whatever its
-              timestamp says (a row written while the clock was slow is not "old").
-            Rows go in batches of sweep_limit, each its own transaction (the store lock is released
-            in between), up to max_batches per table per sweep; backlog_<table> marks a table that
-            still had rows to delete. held_<table> counts rows the cap wanted but the floor kept."""
+        def prune_retention(self) -> Dict[str, int]:
+            """Delete every row of a bounded table except its newest keep[table] rows, by insertion
+            order (rowid), children with their event. No timestamp is read, so no clock -- stepped,
+            slow, jumped, or a stamp in the future -- changes what is deleted. durable_records is
+            bounded only when the cache is off (include_unacknowledged): otherwise
+            prune_acknowledged() owns it. Rows go in batches of sweep_limit, each its own
+            transaction (the store lock is released in between), up to max_batches per table per
+            sweep; backlog_<table> marks a table the sweep did not finish."""
             policy = getattr(self, "retention", None)
             if not policy:
                 return {}
-            now_iso = _iso(now or datetime.now(timezone.utc))
-            floor = timedelta(seconds=policy["floor_s"])
             out: Dict[str, int] = {}
-            for table, when, key, children in self._RETAINED:
-                if table == "durable_records" and not policy["include_unacknowledged"]:
+            for table, _when, key, children in self._RETAINED:
+                n = policy["keep"].get(table)
+                if n is None or (table == "durable_records" and not policy["include_unacknowledged"]):
                     continue
-                with self._lock, self._reading() as con:
-                    newest = con.execute("SELECT MAX(%s) FROM %s" % (when, table)).fetchone()[0]
-                    hwm_row = con.execute("SELECT value FROM durable_meta WHERE key = ?",
-                                          (self._HWM_KEY + table,)).fetchone()
                 out[table] = 0
-                if newest is None:
-                    continue
-                try:
-                    ref = _parse_utc(str(newest))
-                    hwm = _parse_utc(str(hwm_row[0])) if hwm_row else None
-                except ValueError:
-                    out["skipped_" + table] = 1
-                    continue
-                if str(newest) > now_iso:
-                    out["skipped_" + table] = 1
-                    continue
-                if hwm is not None and ref > hwm + floor:
-                    with self._lock, self._reading() as con:
-                        first = con.execute("SELECT MIN(%s) FROM %s WHERE %s > ?" % (when, table, when),
-                                            (_iso(hwm + floor),)).fetchone()[0]
-                    if _iso(_parse_utc(str(first)) + floor) > now_iso:
-                        out["clock_jump_" + table] = 1
-                        continue
                 for _ in range(policy["max_batches"]):
-                    deleted, held = self._prune_batch(table, when, key, children, ref, policy)
+                    deleted = self._prune_batch(table, key, children, n, policy["sweep_limit"])
                     out[table] += deleted
-                    if held:
-                        out["held_" + table] = held
                     if deleted < policy["sweep_limit"]:
                         break
                 else:
                     out["backlog_" + table] = 1
-                with self._lock, self._transaction() as con:
-                    con.execute("INSERT OR REPLACE INTO durable_meta (key, value) VALUES (?, ?)",
-                                (self._HWM_KEY + table, _iso(max(ref, hwm or ref))))
-            self._retention_last = {"at": now_iso, **out}
+            self._retention_last = {"at": utc_now(), **out}
             return out
     
-        def _prune_batch(self, table: str, when: str, key: str, children: Sequence[str],
-                         ref: datetime, policy: Mapping[str, Any]) -> tuple[int, int]:
-            """One transaction: at most sweep_limit rows of one table. Returns (deleted, held)."""
-            limit = policy["sweep_limit"]
-            floor_cut = _iso(ref - timedelta(seconds=policy["floor_s"]))
+        def _prune_batch(self, table: str, key: str, children: Sequence[str], keep: int,
+                         limit: int) -> int:
+            """One transaction: delete up to `limit` of the oldest rows beyond the newest `keep`."""
             with self._lock, self._transaction() as con:
-                guard = con.execute("SELECT MIN(rowid) FROM %s WHERE %s >= ?" % (table, when),
-                                    (floor_cut,)).fetchone()[0]
-                eligible = "%s < ?" % when + ("" if guard is None else " AND rowid < %d" % guard)
-                doomed: list[str] = []
-                if policy["max_age_s"] > 0:
-                    age_cut = _iso(ref - timedelta(seconds=policy["max_age_s"]))
-                    doomed += [r[0] for r in con.execute(
-                        "SELECT %s FROM %s WHERE %s AND %s < ? ORDER BY %s, %s LIMIT ?"
-                        % (key, table, eligible, when, when, key),
-                        (floor_cut, age_cut, limit))]
-                held = 0
-                if policy["max_rows"] > 0 and len(doomed) < limit:
-                    total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
-                    excess = total - len(doomed) - policy["max_rows"]
-                    if excess > 0:
-                        gone = set(doomed)
-                        extra = [r[0] for r in con.execute(
-                            "SELECT %s FROM %s WHERE %s ORDER BY %s, %s LIMIT ?"
-                            % (key, table, eligible, when, key),
-                            (floor_cut, excess + len(gone)))
-                            if r[0] not in gone][:excess]
-                        held = excess - len(extra)
-                        doomed += extra[:limit - len(doomed)]
+                cut = con.execute("SELECT rowid FROM %s ORDER BY rowid DESC LIMIT 1 OFFSET ?" % table,
+                                  (keep - 1,)).fetchone()
+                if cut is None:
+                    return 0
+                doomed = [r[0] for r in con.execute(
+                    "SELECT %s FROM %s WHERE rowid < ? ORDER BY rowid LIMIT ?" % (key, table),
+                    (cut[0], limit))]
                 for start in range(0, len(doomed), 500):
                     part = doomed[start:start + 500]
                     marks = ",".join("?" for _ in part)
                     for child in children:
                         con.execute("DELETE FROM %s WHERE %s IN (%s)" % (child, key, marks), part)
                     con.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, key, marks), part)
-            return len(doomed), held
+            return len(doomed)
     
         def retention_health(self) -> Dict[str, Any]:
             policy = getattr(self, "retention", None)
             if not policy:
                 return {"enabled": False}
             with self._lock, self._reading() as con:
-                rows = {}
-                for table, when, _key, _children in self._RETAINED:
-                    count, oldest = con.execute(
-                        "SELECT COUNT(*), MIN(%s) FROM %s" % (when, table)).fetchone()
-                    rows[table] = {"rows": int(count), "oldest": oldest}
+                rows = {table: {"rows": int(con.execute("SELECT COUNT(*) FROM %s" % table)
+                                            .fetchone()[0])}
+                        for table, _when, _key, _children in self._RETAINED}
             return {"enabled": True, **policy, "tables": rows,
                     "last_prune": dict(getattr(self, "_retention_last", {}))}
     
@@ -6503,11 +6441,6 @@ data:
         return when.isoformat(timespec="seconds").replace("+00:00", "Z")
     
     
-    def _parse_utc(value: str) -> datetime:
-        """Inverse of _iso(). Raises ValueError for anything else."""
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    
-    
     def encode_json(data: Mapping[str, Any]) -> str:
         return json.dumps(data, separators=(",", ":"), sort_keys=True)
     
@@ -6565,15 +6498,30 @@ data:
         ap.add_argument("--durable-prune-interval-s", type=float, default=DURABLE_PRUNE_INTERVAL_S,
                         help="seconds between background prune sweeps of acknowledged durable "
                              "records; <= 0 disables the background worker")
-        ap.add_argument("--retention-max-age-s", type=float, default=RETENTION_MAX_AGE_S,
-                        help="sqlite ledger: delete batch events, receipts, refusals (and, with "
-                             "--cache none, durable records) older than this; 0 = no age bound")
-        ap.add_argument("--retention-max-rows", type=int, default=RETENTION_MAX_ROWS,
-                        help="sqlite ledger: keep at most this many rows per table, oldest deleted "
-                             "first; 0 = no row bound")
-        ap.add_argument("--retention-floor-s", type=float, default=RETENTION_FLOOR_S,
-                        help="never delete a row younger than this, whatever the bounds say "
-                             "(readers of the ledger rely on it); at least 3600")
+        ap.add_argument("--retention-keep", type=parse_retention_keep, default=RETENTION_KEEP,
+                        metavar="TABLE=N[,TABLE=N...]",
+                        help="sqlite ledger: keep the newest N rows of each named table (batch_events "
+                             "with its outbox and promotions, batch_receipts, batch_refusals, and with "
+                             "--cache none durable_records) by insertion order; empty = off")
+    
+    
+    def parse_retention_keep(value: Any) -> Dict[str, int]:
+        """'batch_events=200000,batch_receipts=30000' -> {table: N}. Raises ValueError (argparse
+        reports it) for anything malformed; the store checks table names and minimums."""
+        if isinstance(value, dict):
+            return dict(value)
+        out: Dict[str, int] = {}
+        for part in str(value or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            table, sep, n = part.partition("=")
+            if not sep or not table.strip() or not n.strip().isdigit():
+                raise ValueError("retention keep must be table=N[,table=N...], got %r" % (value,))
+            if table.strip() in out:
+                raise ValueError("retention keep names %s twice" % table.strip())
+            out[table.strip()] = int(n)
+        return out
     
     
     def make_durable_store(kind: str = DURABLE_STORE,
@@ -7474,16 +7422,15 @@ data:
             redis_target=target,
             durable_store=make_durable_store(args.durable_store, args.durable_db),
         )
-        if args.retention_max_age_s > 0 or args.retention_max_rows > 0:
+        if args.retention_keep:
             if not isinstance(store.durable_store, SqliteDurableRecordStore):
-                raise SystemExit("--retention-* needs --durable-store sqlite")
+                raise SystemExit("--retention-keep needs --durable-store sqlite")
             # With --cache none nothing is ever cache-acknowledged, so prune_acknowledged() never
             # reclaims a durable record: the bounded retention covers them too.
-            store.durable_store.configure_retention(
-                max_age_s=args.retention_max_age_s, max_rows=args.retention_max_rows,
-                floor_s=args.retention_floor_s, include_unacknowledged=not legacy_routes)
+            store.durable_store.configure_retention(keep=args.retention_keep,
+                                                    include_unacknowledged=not legacy_routes)
             if args.durable_prune_interval_s <= 0 or args.durable_retention_days <= 0:
-                raise SystemExit("--retention-* runs on the prune worker: set "
+                raise SystemExit("--retention-keep runs on the prune worker: set "
                                  "--durable-prune-interval-s and --durable-retention-days above 0")
         replay = (store.replay_pending(limit=args.durable_replay_limit) if legacy_routes
                   else {"attempted": 0, "failed": 0})
