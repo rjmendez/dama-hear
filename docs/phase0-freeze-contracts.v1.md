@@ -14,14 +14,14 @@ python3 tools/freeze_contracts.py --check
 
 | section | sha256 |
 | --- | --- |
-| baseline | 08a6063d35cd904dd3df2452f7cee086ff9ddb899c209de3f7a52bca4ac678b2 |
+| baseline | 0531c1ff6c76b9371e0a39607fc97d248e5648f4184a462be704f883873610d3 |
 | wire_profiles | 4ea3d122ddf5d4f736624acd394fec2a82a8cec8550fc63c36f1af1e6502bbba |
-| firmware_build_metadata | 4a949eaad9870ca365ebd4987c32c7ba58750da69a297f18d74b6e95146cc85c |
+| firmware_build_metadata | b31222106969a916e0b078ae758624b422d26dbb06b27388deab10c07db1ed08 |
 | schemas | 093cdafddb09365291f71e7fc02ca1a9018253a9e5e9a3af0a8781ff7ada3eb9 |
 | published_contracts | a87c434d400f4f31ec4cc252761fff18ee14355a8170cf80133ef72315c082f3 |
 | mqtt_topics | 800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8 |
 | redis_keys | d7ca4d6fb110a1d3587adf6357413412444957728ae13cefe047279c85729a03 |
-| kubernetes_and_pvc_layout | 973d4740a223801eac024f21466e7b3fab322ea1f0a22b00571d542e9b4fa36a |
+| kubernetes_and_pvc_layout | 002d2e77ad25fb774fad537aebaae5d06bb707f445fd5dc9c2caa437d5aeedac |
 | corpus_fixture_metadata | 52ddc9da76e76e5b920512c82bb9529b9075fea44faa6ce526d9347b35550af0 |
 
 ## Compatibility
@@ -227,7 +227,7 @@ Manifest hashes:
 | --- | --- | --- |
 | deploy/k8s/hear-annotate.yaml | 40926 | 43537c445a510b443e4d28e1c0bb592347c58da5713f38bba1c8b4a4c74e118e |
 | deploy/k8s/hear-birdnet.yaml | 7474 | 9a4265e78c5c03e10a563b1a178582492e3f0aeef0c47f630f56fe23c06c6aa5 |
-| deploy/k8s/hear-drain.yaml | 19586 | 36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54 |
+| deploy/k8s/hear-drain.yaml | 20033 | b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4 |
 | deploy/k8s/hear-embed.yaml | 9190 | 1f3e86e8d5d1f57f4bc5d8d4ca6adb958671f5a65c7db7b21e47225916d465ad |
 | deploy/k8s/hear-heartbeat.yaml | 7399 | 940c16b04a77df7f39d1d6f32d4b32a7465d65e25893f3a1c6c2001126e4d496 |
 | deploy/k8s/hear-mqtt-bridge.yaml | 6546 | 824a8134c4b98ebe0609925ee68ed2c98ccf8a5a0ca644a6a8c8132ede784dcd |

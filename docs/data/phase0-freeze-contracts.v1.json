@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "08a6063d35cd904dd3df2452f7cee086ff9ddb899c209de3f7a52bca4ac678b2",
+  "baseline_hash": "0531c1ff6c76b9371e0a39607fc97d248e5648f4184a462be704f883873610d3",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "4a949eaad9870ca365ebd4987c32c7ba58750da69a297f18d74b6e95146cc85c",
+    "section_hash": "b31222106969a916e0b078ae758624b422d26dbb06b27388deab10c07db1ed08",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "e99d9df154872a2482b91f2ffdafbc1c5b8b71da681763647dd1e6c215a3f928",
-        "size_bytes": 57996
+        "sha256": "882bf9b167baaf99dc45109f62f3b4cdff2118912d10a1cabf8a2cfde39af795",
+        "size_bytes": 58723
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,8 +323,8 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "7fafcfb149d619882b00044bf30ca7d8038ff4817b1494b3af93eab819799bfc",
-        "size_bytes": 384759
+        "sha256": "b4144f71f8ad27e462d31197c73de3233bfe77d220486c4eeb8ee111ad054653",
+        "size_bytes": 386365
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
@@ -480,8 +480,8 @@
       },
       {
         "path": "deploy/k8s/hear-drain.yaml",
-        "sha256": "36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54",
-        "size_bytes": 19586
+        "sha256": "b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4",
+        "size_bytes": 20033
       },
       {
         "path": "deploy/k8s/hear-embed.yaml",
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "973d4740a223801eac024f21466e7b3fab322ea1f0a22b00571d542e9b4fa36a"
+    "section_hash": "002d2e77ad25fb774fad537aebaae5d06bb707f445fd5dc9c2caa437d5aeedac"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",

@@ -314,6 +314,45 @@ DEFAULT_MAX_CLIPS_DEFERRED = 0
 DEFAULT_MAX_CLIPS_LOST = -1
 
 
+#: The node's admin token travels as this header, never in the URL (firmware hear_auth.h). Since
+#: 2026-12-16 every node route this drain reads -- /detections, /sd, /ls, /audio -- needs it, and
+#: /status leaves out the measured position without it.
+ADMIN_HEADER = "X-Hear-Auth"
+#: host -> admin token, filled by set_admin_tokens() from the --node list.
+_ADMIN_TOKENS: Dict[str, str] = {}
+
+
+def admin_token_for(name: str, env: Optional[Dict[str, str]] = None) -> str:
+    """The admin token for node `name`: $HEAR_ADMIN_TOKEN_<NAME> (upper case, '-' -> '_'), else
+    $HEAR_ADMIN_TOKEN, else ''. Per-node first because each node has its own token."""
+    env = os.environ if env is None else env
+    key = "HEAR_ADMIN_TOKEN_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+    return (env.get(key) or env.get("HEAR_ADMIN_TOKEN") or "").strip()
+
+
+def set_admin_tokens(nodes: Sequence[Tuple[str, str]],
+                     env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Map each node's host to its token. Returns the names that have none (they will be refused
+    by the node with 401, which the run reports per file as it does any other HTTP error)."""
+    _ADMIN_TOKENS.clear()
+    missing = []
+    for name, host in nodes:
+        tok = admin_token_for(name, env)
+        if tok:
+            _ADMIN_TOKENS[host] = tok
+        else:
+            missing.append(name)
+    return missing
+
+
+def _request(url: str) -> Any:
+    """`url` as a Request carrying its host's admin token in the header, or the bare url."""
+    tok = _ADMIN_TOKENS.get(urllib.parse.urlsplit(url).hostname or "")
+    if not tok:
+        return url
+    return urllib.request.Request(url, headers={ADMIN_HEADER: tok})
+
+
 def _get(url: str, timeout: float = DEFAULT_TIMEOUT_S) -> bytes:
     """`GET url` -> body, with `timeout` enforced as a HARD WALL-CLOCK BOUND ON THE WHOLE CALL.
 
@@ -334,7 +373,7 @@ def _get(url: str, timeout: float = DEFAULT_TIMEOUT_S) -> bytes:
 
     def _do() -> None:
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with urllib.request.urlopen(_request(url), timeout=timeout) as r:
                 q.put(("ok", r.read()))
         except Exception as e:  # noqa: BLE001 -- re-raised in the calling thread, not swallowed
             q.put(("err", e))
@@ -2797,6 +2836,10 @@ def main(argv=None) -> int:
             ap.error("--node wants NAME=IP, got %r" % spec)
         name, ip = spec.split("=", 1)
         nodes.append((name.strip(), ip.strip()))
+    no_token = set_admin_tokens(nodes)
+    if no_token:
+        sys.stderr.write("hear_drain: no admin token for %s (set HEAR_ADMIN_TOKEN_<NODE> or "
+                         "HEAR_ADMIN_TOKEN); those nodes will answer 401\n" % ", ".join(no_token))
     if a.check:
         code, lines = check(root, a.max_stale_s, max_unfetched_bytes=a.max_unfetched_bytes,
                             unfetched_window_s=a.unfetched_window_s,

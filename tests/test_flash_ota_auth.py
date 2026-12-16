@@ -152,18 +152,26 @@ class TestTheRefusalIsWiredIntoTheFlashItself:
 
 
 class TestTheSketchStillWantsTheHeaderThisSends:
-    def test_the_firmware_reads_the_header_flash_py_writes(self):
-        ino = (ROOT / "firmware" / "hear_node" / "hear_node.ino").read_text(errors="replace")
-        assert 'http.hasHeader("X-Hear-Auth")' in ino
-        assert "ota_authorized = hear_ota_auth_ok();" in ino
+    """Against the compiled firmware header (hear_auth.h), not its spelling."""
 
-    def test_an_empty_compiled_in_token_refuses_non_ota_admin_routes(self):
-        """The premise of the lockout refusal, asserted against the source it is about."""
-        ino = (ROOT / "firmware" / "hear_node" / "hear_node.ino").read_text(errors="replace")
-        assert "#define HEAR_ADMIN_TOKEN \"\"" in ino
-        assert "if (!wn) return false;" in ino
+    @pytest.fixture(scope="class")
+    def auth(self):
+        from tests import hear_auth_lib as HA
+        lib = HA.load()
+        if lib is None:
+            pytest.skip("no cc on PATH: hear_auth.h was NOT executed by this run")
+        return lib
 
-    def test_update_has_the_last_resort_recovery_valve(self):
-        ino = (ROOT / "firmware" / "hear_node" / "hear_node.ino").read_text(errors="replace")
-        assert "static bool hear_ota_auth_ok()" in ino
-        assert "if (!admin_token_runtime()[0]) return true;" in ino
+    def test_the_firmware_reads_the_header_flash_py_writes(self, auth):
+        cmd = flash.ota_curl_cmd("10.0.0.9", "/tmp/fw.bin", "tok")
+        assert cmd[cmd.index("-H") + 1] == auth.w_hdr().decode() + ": tok"
+        assert auth.w_tok(b"tok", b"tok") == 1
+
+    def test_an_empty_compiled_in_token_refuses_non_ota_admin_routes(self, auth):
+        """The premise of the lockout refusal: no configured token accepts nothing."""
+        assert auth.w_tok(b"", b"") == 0
+        assert auth.w_tok(b"", b"tok") == 0
+
+    def test_update_has_the_last_resort_recovery_valve_on_the_fallback_ap_only(self, auth):
+        assert auth.w_ota(0, 0, 1) == 1
+        assert auth.w_ota(0, 0, 0) == 0
