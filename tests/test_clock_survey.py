@@ -118,6 +118,49 @@ def test_off_second_anchor_is_rejected():
     assert (m["anchors"], m["anchors_off_second"]) == (1, 1)
 
 
+def test_reduce_status_skips_the_trimmed_null_position():
+    # A node asked without X-Hear-Auth answers "pos": null (#307). Was: TypeError in the poll
+    # thread, which killed that node's survey.
+    st = status(1, 6_000_000)
+    st["pos"] = None
+    out = cs.reduce_status(st)
+    assert "pos" not in out
+    assert out["gps"] == {"fix": 1, "sats": 9, "tacc_ns": 0, "pmtk_glitch": 3}
+
+
+def test_twin_a_full_status_keeps_hacc():
+    assert cs.reduce_status(status(1, 6_000_000))["pos"] == {"hacc_m": 2.5}
+
+
+def test_a_survey_of_trimmed_statuses_runs_and_reports_no_hacc():
+    st = [status(1 + k, 6_000_000 + k * 1_000_025) for k in range(3)]
+    for x in st:
+        x["pos"] = None
+    now = [0.0]
+
+    def fetch(host):
+        return st.pop(0)
+
+    def sleep(dt):
+        now[0] += 1.0
+
+    records, errors = cs.poll("h", 3.0, 1.0, fetch=fetch, clock=lambda: now[0], sleep=sleep)
+    assert (len(records), errors) == (3, [])
+    for r in records:
+        r["host"] = {"t_send": 0.0, "t_recv": 0.0}
+    assert cs.analyse(records)["declared"]["hacc_m"] is None
+
+
+def test_the_admin_token_goes_in_the_header_never_the_url():
+    req = cs.status_request("node.local", "tok-1")
+    assert (req.full_url, req.get_header("X-hear-auth")) == ("http://node.local/status", "tok-1")
+
+
+def test_twin_no_token_sends_no_header():
+    req = cs.status_request("node.local", None)
+    assert (req.full_url, req.header_items()) == ("http://node.local/status", [])
+
+
 def test_counters_states_and_declared_sigma():
     recs = series([1_000_025] * 3)
     recs[2]["time"]["state"] = "HOLDOVER"
@@ -174,7 +217,7 @@ def test_main_exit_code_follows_whether_the_node_answered(monkeypatch, capsys, t
     recs = series([1_000_025] * 2) if answers else []
     seen = []
 
-    def fake_poll(host, duration, interval):
+    def fake_poll(host, duration, interval, fetch):
         seen.append((host, duration, interval))
         return recs, []
 
@@ -185,3 +228,29 @@ def test_main_exit_code_follows_whether_the_node_answered(monkeypatch, capsys, t
     assert json.loads(capsys.readouterr().out)["k"]["samples"] == len(recs)
     lines = path.read_text().splitlines()
     assert [json.loads(x)["survey_name"] for x in lines] == ["k"] * len(recs)
+
+
+@pytest.mark.parametrize("env,want", [
+    ({"HEAR_ADMIN_TOKEN_K": "per-node", "HEAR_ADMIN_TOKEN": "fleet"}, "per-node"),
+    ({"HEAR_ADMIN_TOKEN": "fleet"}, "fleet"),
+    ({}, None),
+])
+def test_main_fetches_with_the_nodes_admin_token(monkeypatch, capsys, env, want):
+    for k in ("HEAR_ADMIN_TOKEN_K", "HEAR_ADMIN_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    tokens = []
+
+    def fake_fetch(host, timeout=5.0, token=None):
+        tokens.append((host, token))
+        return status(1, 6_000_000)
+
+    def fake_poll(host, duration, interval, fetch):
+        fetch(host)
+        return [], []
+
+    monkeypatch.setattr(cs, "fetch_status", fake_fetch)
+    monkeypatch.setattr(cs, "poll", fake_poll)
+    assert cs.main(["k=192.0.2.9", "--duration", "1"]) == 1
+    assert tokens == [("192.0.2.9", want)]
