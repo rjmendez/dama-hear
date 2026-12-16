@@ -53,7 +53,7 @@ jobs:
 
       - name: regenerate every CPU lock inside its pinned base
         run: |
-          for v in numeric ml-cpu; do
+          for v in numeric ml-cpu pip; do
             python3 deploy/images/gen_pip_lock.py "$v" > "requirements/lock/$v.txt"
           done
           # Service closures resolve the same way, inside the same pinned base -- hear-runtime
