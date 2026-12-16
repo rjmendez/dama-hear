@@ -38,6 +38,18 @@ typedef struct {
   char idempotency_key[HEAR_SPOOL_IDEMPOTENCY_KEY_MAX];
 } hear_spool_batch_plan_t;
 
+// Whether spool_pump() may POST now. A full batch skips the flush timer so a backlog drains
+// without waiting HEAR_SPOOL_FLUSH_MS per batch. It must not skip the failure backoff: with the
+// backoff bypassed, a node with a large backlog and a failing endpoint retried on every loop
+// pass. nyquist, 2026-12-16, backlog 5167 against a 404: spool.failures rose ~0.9 per second,
+// each attempt a full TLS round trip on the loop thread.
+static inline bool hear_spool_send_due(uint32_t now_ms, uint32_t next_send_ms,
+                                       uint32_t backlog_records, uint32_t failures) {
+  if (!backlog_records) return false;
+  if ((int32_t)(now_ms - next_send_ms) >= 0) return true;
+  return failures == 0 && backlog_records >= HEAR_SPOOL_BATCH_MAX_ITEMS;
+}
+
 static inline int hear_spool_event_record_encode(const hear_push_event_t *ev, uint32_t seq,
                                                  char *json_out, size_t json_cap,
                                                  uint8_t *record_out, size_t record_cap) {
