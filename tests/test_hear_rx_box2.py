@@ -1519,6 +1519,12 @@ def test_an_unknown_shared_mode_is_refused():
         HR.BatchCredentialStore([], shared_mode="maybe")
 
 
+@pytest.mark.parametrize("mode", ["accept", "refuse"])
+def test_both_shared_modes_are_taken(mode):
+    store = HR.BatchCredentialStore([], shared_mode=mode)
+    assert (store.shared_mode, store.enrolled_devices) == (mode, frozenset())
+
+
 def test_rc_accepts_the_shared_token_by_default_and_passes_the_switch():
     args = HR.parse_args(_rc_receiver_args())
     assert args.shared_credential == "accept"
@@ -1752,19 +1758,10 @@ def test_check_says_ok_once_every_node_uses_its_own(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def provlib(tmp_path_factory):
-    cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("no cc on PATH: the firmware's PROV parser was NOT executed by this run")
+def provlib():
     hdr = ROOT / "firmware" / "lib" / "hear_platform" / "src" / "hear_prov_line.h"
-    d = tmp_path_factory.mktemp("prov")
-    (d / "w.c").write_text('#include "%s"\n' % hdr + "const char *w_parse(const char *l, "
-                           "hear_prov_t *p){return hear_prov_parse(l, p);}\n")
-    so = d / "w.so"
-    r = subprocess.run([cc, "-O2", "-fPIC", "-shared", str(d / "w.c"), "-o", str(so)],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
-    lib = ctypes.CDLL(str(so))
+    lib = _build("prov", '#include "%s"\n' % hdr + "const char *w_parse(const char *l, "
+                 "hear_prov_t *p){return hear_prov_parse(l, p);}\n")
     lib.w_parse.restype = ctypes.c_char_p
     return lib
 
