@@ -132,6 +132,15 @@ it from one latched boolean and a growing sigma: `state` is one of `LOCKED`, `HO
 `boot_epoch_us`, `boot_id`, and `discontinuity_flags` say how old the anchor is, which boot wrote
 the row, and whether the node is still settling from boot or another discontinuity.
 
+Every pushed heartbeat and event (and so every spooled record) carries the same `time` object
+plus the clock context beside the stamp, appended so the deployed receiver takes it unchanged:
+`domain` (`gps_pps` when anchored to a PPS edge, `monotonic` when not -- the ingest schema's clock
+tiers), `holdover_s` (whole seconds free-running on the crystal, 0 while `LOCKED`, null with no
+anchor), `fix` and `sats`, and `sigma_source` with `sigma_terms_ns` `{anchor, drift}`, which add up
+to `sync_sigma_ns`. The anchor term is the GPS module's **measured** tAcc when that exceeds the
+25 us PPS envelope (`sigma_source: gps_tacc`), else the envelope (`pps_envelope`); with tAcc at
+the 21-38 ns every node has shown so far, `sync_sigma_ns` is unchanged (`clock_sigma.h`).
+
 `/status selftest.mic` remains the legacy compatibility field (`ok` / `silent` / `saturated`),
 but it is no longer where quiet audio gets collapsed into hardware failure. The explicit fields
 are `selftest.mic_state` (`capture-failure`, `stuck`, `floating`, `quiet`, `saturated`,

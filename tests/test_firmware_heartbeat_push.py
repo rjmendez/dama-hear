@@ -108,6 +108,13 @@ def hb(tmp_path_factory):
           "    .anchor_age_us = 18446744073709551615ULL,\n"
           "    .boot_epoch_us = 9223372036854775807LL,\n"
           '    .boot_id = "ffffffffffffffff", .discontinuity_flags = 4294967295U,\n'
+          # the clock context at its widest: the longer domain name, a saturated holdover and
+          # sigma terms, the most negative fix/sats an int can carry, the longer source name
+          '    .clk = {.domain = "monotonic", .holdover_s = 9223372036854775807LL,\n'
+          "            .fix = -2147483647 - 1, .sats = -2147483647 - 1,\n"
+          '            .sigma_source = "pps_envelope",\n'
+          "            .sigma_anchor_ns = 18446744073709551615ULL,\n"
+          "            .sigma_drift_ns = 18446744073709551615ULL},\n"
           "    .wifi_has_rssi = 1, .wifi_rssi_dbm = -2147483647,\n"
           "    .scene_rows_written = 4294967295UL, .dets_rows_written = 4294967295UL,\n"
           "    .clips_written = 4294967295UL, .clips_evicted = 4294967295UL};\n"
@@ -359,6 +366,9 @@ def test_a_maximally_populated_phase0_heartbeat_wraps_without_truncation(hb):
     assert got["time"]["state"] == "HOLDOVER"
     assert got["time"]["discontinuity_flags"] == 4294967295
     assert got["time"]["boot_id"] == "ffffffffffffffff"
+    assert got["time"]["sigma_terms_ns"] == {"anchor": 18446744073709551615,
+                                             "drift": 18446744073709551615}
+    assert got["time"]["holdover_s"] == 9223372036854775807
     assert len(body) < body_max, "the encoder itself must fit the body buffer"
 
     device_id = b"n" * (node_id_size - 1)
