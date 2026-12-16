@@ -774,7 +774,7 @@ wrong image back. Builds made without PSRAM expectations skip the check entirely
     # ⚠️use flash.py: it picks this node's FQBN. The line below is the class default (octal).
     arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PSRAM=opi \
       --output-dir .otabuild/out firmware/hear_node
-    curl -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
 
 `/ota` shows the running partition, the boot counter, and whether this image has been accepted.
 
@@ -881,11 +881,23 @@ stalled loop.
 
 ## Reaching it without the cable
 
+⚠️**Every route except `/`, `GET /status` and `GET /gate` needs the node's admin token** in the
+header `X-Hear-Auth: <token>` (never `?token=`; the node ignores it). The check is one middleware in
+front of every handler, default-deny (`hear_auth.h`), so a new route is protected unless it is
+added to `hear_open_routes[]`. Without the token `/status` reports `"pos":null` and an empty
+`net.bssid`. A node with no admin token takes a tokenless `POST /update` only from a client joined
+to its own fallback AP; its AP password is printed on USB serial, never in `/log`.
+
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" 'http://<node>/sd?file=/dets.csv&tail=2000'
+
+`tools/hear_drain.py` and `tools/node_survey.py` read the token from `HEAR_ADMIN_TOKEN_<NODE>`
+(upper case) or `HEAR_ADMIN_TOKEN`.
+
 | | |
 |---|---|
 | `GET /log` | the boot log, from a 6 kB RAM ring |
 | `POST /reboot` | restart. POST only, so a link prefetcher cannot reboot a node by looking at it |
-| `POST /update` | firmware, `curl -F firmware=@<bin>` |
+| `POST /update` | firmware, `curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@<bin>` |
 | `GET /sd?file=/scene.csv&tail=N` | any file off the card |
 | `GET /audio` | what the PSRAM ring currently holds, as JSON |
 | `GET /audio?from=<utc_us>&dur=<s>` | that window of raw PCM as a WAV |
@@ -895,9 +907,8 @@ stalled loop.
 Every diagnosis worth having so far — the 230400-baud UBX scan, the driven-vs-floating pin probes,
 the I²C scan — came out of the boot log, which used to exist only on USB. It survives the cable now.
 
-⚠️**`/log` does not print the network name.** It says `network 1/3`. These endpoints are
-unauthenticated and the node is meant to sit outdoors; handing the SSID to anyone who can reach
-port 80 is not a trade worth making for a line of log.
+⚠️**`/log` does not print the network name or the AP password.** It says `network 1/3`. `/log`
+needs the token now, but a log is copied around; secrets do not belong in it.
 
 ⚠️**The failback will not revert a proven image.** Carrying the node out of WiFi range means no
 join, never healthy, reboot at 90 s — three of those and the old logic would have rolled back

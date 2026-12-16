@@ -10,15 +10,15 @@ them.
 | # | Severity | Finding | Status |
 |---|----------|---------|--------|
 | 1 | CRITICAL | Unauthenticated `/update`, `/reboot`, `/format` | **Fixed**, residuals in 8, 9, 10 |
-| 2 | HIGH | Unauthenticated audio, detections, SD, status | **Open** (partly narrowed) |
+| 2 | HIGH | Unauthenticated audio, detections, SD, status | **Fixed in source** (default-deny middleware; not yet flashed) |
 | 3 | HIGH | TLS verification disabled on push | **Fixed** (opt-in only) |
 | 4 | HIGH | Plaintext MQTT bridge | **Fixed in the manifest**; plaintext still accepted |
-| 5 | HIGH | Shared fallback-AP password | **Partly fixed**: the default is derivable |
+| 5 | HIGH | Shared fallback-AP password | **Fixed in source**: random, NVS, USB serial only |
 | 6 | HIGH | Static credentials compiled into firmware | **Fixed for releases**; NVS is plaintext |
 | 7 | HIGH | Plaintext heartbeat ingest, shared token | **Partly fixed** |
 | 8 | HIGH | OTA image signature is not checked on the node | **Open** |
-| 9 | MEDIUM | Tokenless `/update` on a node with no admin token | **Open** (deliberate recovery path) |
-| 10 | LOW | Admin token accepted in the query string | **Open** |
+| 9 | MEDIUM | Tokenless `/update` on a node with no admin token | **Fixed in source**: fallback AP only |
+| 10 | LOW | Admin token accepted in the query string | **Fixed in source**: header only |
 | 11 | HIGH | One ingest credential for the fleet | **Open** |
 
 Line numbers are `firmware/hear_node/hear_node.ino` unless a file is named.
@@ -46,6 +46,12 @@ None of these asks for a token: `/`, `/status`, `/detections`, `/audio`, `/sd`, 
 Remediation: require the token on every route that returns audio, files, logs or position, and
 keep an unauthenticated `/status` to what fleet tooling needs.
 
+**Fixed in source (fix/node-auth-data-routes):** one WebServer middleware runs
+`hear_route_class()` (`firmware/hear_node/hear_auth.h`) on every request. It is default-deny: only
+`/`, `GET /status` and `GET /gate` are open; every other route, registered or not, needs
+`X-Hear-Auth`. Without the token `/status` carries `"pos":null` and an empty `net.bssid`.
+`tests/test_firmware_route_auth.py` compiles and runs the policy.
+
 ### 3. Push TLS: fixed
 
 Push clients pin a root CA (`setCACert`, `firmware/hear_node/hear_push_ca.h`). `setInsecure()` is
@@ -66,6 +72,10 @@ so anyone in radio range can work it out (inferred from ESP32 MAC allocation, no
 password is also written to the log ring that `/log` serves (5229, finding 2).
 
 Remediation: always enroll a random password; do not log it.
+
+**Fixed in source:** an unenrolled node draws a 24-hex-character password from the hardware RNG
+once, keeps it in NVS (`hear_ap`/`pw`) and prints it on USB serial only; the log line names the SSID
+and says where the password is.
 
 ### 6. Credentials in firmware: fixed for releases
 
@@ -91,10 +101,14 @@ A node with no admin token accepts `/update` from anyone who can reach it
 `ota_recovery_open`. Remediation: enroll every node with an admin token, or limit the path to the
 fallback AP.
 
+**Fixed in source:** `hear_ota_allowed()` accepts a tokenless image only from a client on the
+node's own fallback AP (request's local IP is the softAP IP). A node with a token takes `/update`
+with that token on any link; every node stays USB-flashable.
+
 ### 10. Token in the query string: open
 
 `hear_auth_ok` also accepts `?token=` (1815), which ends up in shell history and proxy logs.
-Remediation: header only.
+Remediation: header only. **Fixed in source:** `hear_auth_ok` reads only the header.
 
 ### 11. Shared ingest credential: open
 

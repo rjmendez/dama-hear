@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -89,13 +90,29 @@ def reduce_status(status: dict) -> dict:
             continue
         if subkeys is None:
             out[key] = status[key]
+        elif not isinstance(status[key], dict):
+            # A node answering without the admin header trims /status: "pos": null. Nothing to
+            # keep from it, and nothing to crash the polling thread over.
+            continue
         else:
             out[key] = {k: status[key][k] for k in subkeys if k in status[key]}
     return out
 
 
-def fetch_status(host: str, timeout: float = 5.0) -> dict:
-    with urllib.request.urlopen("http://%s/status" % host, timeout=timeout) as r:
+ADMIN_HEADER = "X-Hear-Auth"
+
+
+def status_request(host: str, token: Optional[str] = None) -> urllib.request.Request:
+    """GET /status, with the node's admin token in the header when there is one: without it the
+    node answers the trimmed /status ("pos": null, so no hacc_m), never an error."""
+    req = urllib.request.Request("http://%s/status" % host)
+    if token:
+        req.add_header(ADMIN_HEADER, token)
+    return req
+
+
+def fetch_status(host: str, timeout: float = 5.0, token: Optional[str] = None) -> dict:
+    with urllib.request.urlopen(status_request(host, token), timeout=timeout) as r:
         return json.load(r)
 
 
@@ -225,7 +242,7 @@ def analyse(records: Sequence[dict], errors: Sequence[dict] = ()) -> dict:
         "samples_not_matching_formula": sum(
             1 for s, age in sig
             if abs(s - (DECLARED_ANCHOR_SIGMA_NS + DECLARED_DRIFT_PPM * age / 1000.0)) > 1000),
-        "hacc_m": last.get("pos", {}).get("hacc_m"),
+        "hacc_m": (last.get("pos") or {}).get("hacc_m"),
     }
 
     timed = [r for r in records if r.get("time", {}).get("valid")]
@@ -266,7 +283,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     results = {}
 
     def run(name: str, host: str) -> None:
-        results[name] = poll(host, args.duration, args.interval)
+        # HEAR_ADMIN_TOKEN_<NAME>, else HEAR_ADMIN_TOKEN (hear_drain's convention); none: trimmed.
+        token = (os.environ.get("HEAR_ADMIN_TOKEN_" + name.upper().replace("-", "_"))
+                 or os.environ.get("HEAR_ADMIN_TOKEN") or None)
+        results[name] = poll(host, args.duration, args.interval,
+                             fetch=lambda h: fetch_status(h, token=token))
 
     threads = [threading.Thread(target=run, args=t) for t in targets]
     for t in threads:
