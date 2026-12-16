@@ -1316,7 +1316,8 @@ NYQ_TOKEN = "nyquist-own-push-token-for-tests"
 KAS_TOKEN = "kasami-own-push-token-for-tests"
 
 
-def _node_credentials(tmp_path, *, nodes, shared=True) -> str:
+def _node_credentials(tmp_path, *, nodes, shared=True, supersede=None) -> str:
+    supersede = set(nodes) if supersede is None else set(supersede)
     rows = []
     if shared:
         rows.append({"principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
@@ -1326,17 +1327,18 @@ def _node_credentials(tmp_path, *, nodes, shared=True) -> str:
     for node, token in nodes.items():
         rows.append({"principal_id": "node:" + node, "site_id": SITE, "scope": "device",
                      "device_id": node, "permissions": ["ingest:write", "clip:write"],
-                     "key_id": "node:" + node,
+                     "key_id": "node:" + node, "supersedes_shared": node in supersede,
                      "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
     path = tmp_path / "credentials.json"
     path.write_text(json.dumps({"credentials": rows}), encoding="utf-8")
     return str(path)
 
 
-def _node_adapter(tmp_path, *, nodes, shared=True, shared_mode="accept", **kw):
+def _node_adapter(tmp_path, *, nodes, shared=True, shared_mode="accept", supersede=None, **kw):
     durable = HR.make_durable_store("sqlite", str(tmp_path / "rx.sqlite3"))
     creds = HR.BatchCredentialStore.from_file(
-        _node_credentials(tmp_path, nodes=nodes, shared=shared), shared_mode=shared_mode)
+        _node_credentials(tmp_path, nodes=nodes, shared=shared, supersede=supersede),
+        shared_mode=shared_mode)
     return HR.BatchIngestAdapter(durable, creds, raw_root=str(tmp_path / "raw"),
                                  pool_root=str(tmp_path / "pool"), adapter_version="test",
                                  vad=PP.BandEnergyVAD(), batch_audio="refuse", **kw)
@@ -1419,6 +1421,27 @@ def test_the_shared_token_is_refused_for_a_node_that_has_its_own(tmp_path, spool
     assert adapter.credentials_health()["still_on_shared"] == []
 
 
+def test_a_node_row_without_supersedes_shared_does_not_cut_the_node_off(tmp_path, spoolfw):
+    # Rollout: the node's row goes into the file before the node is re-provisioned. Until the
+    # row says supersedes_shared, the shared token the node still holds must keep working, and
+    # the node's own token works as well.
+    raw, key = _fw_batch(spoolfw)
+    stored = {}
+    for name, token in (("shared", TOKEN), ("own", NYQ_TOKEN)):
+        (tmp_path / name).mkdir()
+        adapter = _node_adapter(tmp_path / name, nodes={"nyquist": NYQ_TOKEN}, supersede=())
+        with box2_server(adapter) as addr:
+            status, receipt = _post_batch_as(addr, raw, key, spoolfw, token)
+        assert status == 200, receipt
+        assert [r["status"] for r in receipt["results"]] == ["accepted"] * 3
+        stored[name] = _stored_events(adapter)
+    assert stored == {"shared": [("nyquist", "fleet:hear-node")] * 3,
+                      "own": [("nyquist", "node:nyquist")] * 3}
+    health = adapter.credentials_health()
+    assert (health["enrolled_devices"], health["shared_retired_for"]) == (["nyquist"], [])
+    assert health["last_use"]["nyquist"]["credential"] == "device"
+
+
 @pytest.mark.parametrize("token,frame_device", [
     (TOKEN, "rankine"),          # shared token, a frame naming a node with no token of its own
     (KAS_TOKEN, "kasami"),       # kasami's own token, a frame naming kasami
@@ -1480,6 +1503,10 @@ def test_clip_init_binds_the_token_to_the_node(tmp_path, clipfw, nodes, token, w
      "credential 0 legacy_shared requires scope site"),
     ({"scope": "site", "legacy_shared": "yes"},
      "credential 0 legacy_shared must be true or false"),
+    ({"scope": "site", "supersedes_shared": True},
+     "credential 0 supersedes_shared requires scope device"),
+    ({"scope": "device", "device_id": "nyquist", "supersedes_shared": 1},
+     "credential 0 supersedes_shared must be true or false"),
 ])
 def test_a_malformed_legacy_shared_row_is_refused(tmp_path, row, why):
     base = {"principal_id": "p", "site_id": SITE, "permissions": ["ingest:write"],
@@ -1700,7 +1727,7 @@ def test_the_credentials_file_it_builds_is_what_the_receiver_enforces(tmp_path, 
         "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
         "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}]}), encoding="utf-8")
     got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep-shared", str(old),
-                    "nyquist", "kasami")
+                    "--supersede", "nyquist", "nyquist", "kasami")
     assert got.returncode == 0, got.stderr
     nyq = NT.read_store("nyquist", store)["HEAR_PUSH_TOKEN"]
     kas = NT.read_store("kasami", store)["HEAR_PUSH_TOKEN"]
@@ -1710,6 +1737,7 @@ def test_the_credentials_file_it_builds_is_what_the_receiver_enforces(tmp_path, 
     creds = HR.BatchCredentialStore.from_file(str(path))
     assert creds.authenticate("Bearer " + TOKEN).legacy_shared is True
     assert creds.enrolled_devices == frozenset({"nyquist", "kasami"})
+    assert creds.shared_retired_for == frozenset({"nyquist"})
     durable = HR.make_durable_store("sqlite", str(tmp_path / "rx.sqlite3"))
     adapter = HR.BatchIngestAdapter(durable, creds, raw_root=str(tmp_path / "raw"),
                                     pool_root=str(tmp_path / "pool"), adapter_version="test",
@@ -1722,6 +1750,18 @@ def test_the_credentials_file_it_builds_is_what_the_receiver_enforces(tmp_path, 
     assert (shared[0], shared[1]["code"]) == (403, "credential_superseded")
     assert (other[0], other[1]["code"]) == (422, "device_identity_mismatch")
     assert own[0] == 200
+
+
+def test_the_credentials_tool_leaves_the_shared_token_valid_without_supersede(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "nyquist")
+    assert got.returncode == 0, got.stderr
+    assert [r["supersedes_shared"] for r in json.loads(got.stdout)["credentials"]] == [False]
+    refused = _run_tool(tmp_path, "credentials", "--site", SITE, "--supersede", "kasami",
+                        "nyquist")
+    assert (refused.returncode, refused.stdout) == (2, "")
+    assert "--supersede names kasami, which this file gives no token" in refused.stderr
 
 
 def test_lambda_map_is_hashes_to_node_ids(tmp_path):

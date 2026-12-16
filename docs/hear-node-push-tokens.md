@@ -23,14 +23,15 @@ Both ends must accept a node's own token before that node gets it.
 
 - `scope: device`, `device_id: <node>`: that node's own token. Writes as that node only: a frame,
   a clip init or a legacy item naming another device is refused (`device_identity_mismatch`,
-  `item_identity_mismatch`).
+  `item_identity_mismatch`). `"supersedes_shared": true` (default false) also refuses the shared
+  token for that node; set it only once the node holds its own token.
 - `scope: site`, `legacy_shared: true`: the old fleet token. With `--shared-credential accept`
-  (default) it writes as one device per request, and only as a device that has no token of its
-  own; for a re-provisioned device it gets `403 credential_superseded`. With
+  (default) it writes as one device per request, and not as a device whose row supersedes it
+  (`403 credential_superseded`). With
   `--shared-credential refuse` it gets `403 credential_retired` from the headers, before any body
   byte is read.
 
-`/healthz` `credentials` shows `enrolled_devices`, `still_on_shared` and each device's last
+`/healthz` `credentials` shows `enrolled_devices`, `shared_retired_for`, `still_on_shared` and each device's last
 credential kind (in memory; restarts clear it). No token or hash is shown.
 
 ## The provisioning tool
@@ -44,7 +45,8 @@ credential kind (in memory; restarts clear it). No token or hash is shown.
   (`~/.hear_push`), and an admin token and fallback-AP password kept in the store. This
   re-enrolls the lost admin tokens (gap S6) at the same time. The node reboots.
 - `set <node> --net <host>`: needs the firmware route below; refused until the node advertises it.
-- `credentials`, `lambda-map`: build the receiver file and the Lambda map from the store.
+- `credentials [--supersede <node>]...`, `lambda-map`: build the receiver file and the Lambda map
+  from the store. Only nodes named with `--supersede` get `supersedes_shared: true`.
 - `check <node>...`: reads `/healthz` on stdin, exits 0 only when every listed node writes with
   its own token and nobody is still on the shared one.
 
@@ -75,24 +77,26 @@ reboots, and there is no HTTP route. Requested:
 
 ## Rollout
 
-No step cuts a node off: until the last one, every node's current token still works.
+No step cuts a node off: a node's own token is accepted on both ends before the node holds it,
+and the shared token is refused for a node only after the node has written with its own.
 
 1. Merge this PR and the dama-gotchi Lambda PR. Deploy `hear_rx` (default
    `hear_rx_shared_credential=accept`). The live credential file has one site row; until it is
    rebuilt nothing changes.
 2. On the operator machine: `hear_node_token.py issue <node>` for each node.
-3. Build `credentials.json` with `credentials --site <site> --keep-shared <live file> <nodes...>`;
-   install on box2 (0600, owner root, group hearrx readable), `service hear_rx restart`.
-   Build `lambda-map <nodes...>` and apply it to the Lambda (`hear_node_token_sha256` in the
-   `ingest_api` module; owner applies). Both now accept the node tokens and still the shared one.
+3. Build `credentials.json` with `credentials --site <site> --keep-shared <live file> <nodes...>`
+   (no `--supersede` yet); install on box2 (0600, owner root, group hearrx readable),
+   `service hear_rx restart`. Build `lambda-map <nodes...>` and set it as `hear_node_token_sha256`
+   (owner applies). Both ends now accept each node's own token and still the shared one.
 4. Per node: `set <node> --usb <port>` (or `--net <host>` once the firmware route exists).
-   From that moment the shared token is refused for that node on both ends.
-5. Watch `/healthz` `credentials.last_use.<node>.credential == "device"` and the Lambda's
-   `auth=node` log lines for each node.
+5. When `/healthz` shows `credentials.last_use.<node>.credential == "device"` (and the Lambda logs
+   `auth=node device=<node>`): rebuild with `--supersede <node>` for each such node, reinstall and
+   restart, and add the node to `hear_shared_retired_devices` (owner applies). From then on the
+   shared token cannot write as that node on either end.
 6. When `fetch -qo - http://127.0.0.1:5051/healthz | hear_node_token.py check <all nodes>` exits 0:
    `sysrc hear_rx_shared_credential=refuse && service hear_rx restart`. The Lambda needs no
-   switch: the shared `INGEST_API_KEY` stays valid for the Android app, and it is already refused
-   for every device id in the node map (step 3).
+   global switch: the shared `INGEST_API_KEY` stays valid for the Android app, and step 5 already
+   refuses it for every node.
 
 Rollback at any step: restore the previous `credentials.json` (or `sysrc
 hear_rx_shared_credential=accept`) and restart; a node re-provisioned with its own token keeps

@@ -184,6 +184,7 @@ class BatchCredential:
     #: The one fleet-wide push token every node carried before per-node tokens. Site-scoped, so
     #: the body names the device; see BatchCredentialStore.bind_shared for what it may still do.
     legacy_shared: bool = False
+    supersedes_shared: bool = False
 
     @property
     def site_scoped(self) -> bool:
@@ -1485,9 +1486,10 @@ class BatchCredentialStore:
     """Bearer-token lookup by token hash. The file contains hashes, never cleartext tokens.
 
     Per-node migration. A row with `"legacy_shared": true` is the old fleet-wide push token. While
-    `shared_mode` is accept it still works, but only for a device that has no token of its own
-    (no `scope: device` row): once a node is re-provisioned, the shared token can no longer write
-    as that node (403 credential_superseded), and the node's own token can write as nothing else.
+    `shared_mode` is accept it still works for every device except one whose `scope: device` row
+    says `"supersedes_shared": true` (403 credential_superseded). That flag is set only once the
+    node itself holds its own token, so adding a node's row never cuts the node off: until then
+    both its own token and the shared one write as it. A node's own token writes as nothing else.
     `shared_mode` refuse retires the shared token outright (403 credential_retired), checked from
     the headers before any body byte is read. Which credential each device last used is kept in
     memory and shown on /healthz, so the switch is made when no device still uses the shared one.
@@ -1503,6 +1505,9 @@ class BatchCredentialStore:
         self.shared_mode = shared_mode
         self.enrolled_devices = frozenset(
             c.device_id for c in self._by_hash.values() if c.scope == "device" and c.device_id)
+        self.shared_retired_for = frozenset(
+            c.device_id for c in self._by_hash.values()
+            if c.scope == "device" and c.device_id and c.supersedes_shared)
         self._clock = clock
         self._lock = threading.Lock()
         self._last_use: Dict[str, Dict[str, str]] = {}
@@ -1510,14 +1515,14 @@ class BatchCredentialStore:
     def bind_shared(self, cred: BatchCredential, device_id: Any) -> Optional[str]:
         """The device a legacy shared credential is writing as, or None for any other credential.
 
-        Raises 403 credential_superseded when that device has its own token: from then on only
-        that token can write as it. A body that names no usable device id binds nothing and the
+        Raises 403 credential_superseded when that device's row supersedes the shared token: from
+        then on only its own token can write as it. A body that names no usable device id binds nothing and the
         route's own validation refuses it."""
         if not cred.legacy_shared:
             return None
         if not isinstance(device_id, str) or not device_id:
             return None
-        if device_id in self.enrolled_devices:
+        if device_id in self.shared_retired_for:
             raise ProblemDetailError(
                 status=403, code="credential_superseded",
                 detail="this device has its own push token; the shared token may not write as it")
@@ -1541,6 +1546,7 @@ class BatchCredentialStore:
             "shared_mode": self.shared_mode,
             "shared_configured": any(c.legacy_shared for c in self._by_hash.values()),
             "enrolled_devices": sorted(self.enrolled_devices),
+            "shared_retired_for": sorted(self.shared_retired_for),
             "still_on_shared": sorted(d for d, v in last.items() if v["credential"] == "shared"),
             "last_use": last,
         }
@@ -1579,6 +1585,11 @@ class BatchCredentialStore:
                 raise ValueError(f"credential {idx} legacy_shared must be true or false")
             if legacy_shared and scope != "site":
                 raise ValueError(f"credential {idx} legacy_shared requires scope site")
+            supersedes_shared = row.get("supersedes_shared", False)
+            if not isinstance(supersedes_shared, bool):
+                raise ValueError(f"credential {idx} supersedes_shared must be true or false")
+            if supersedes_shared and scope != "device":
+                raise ValueError(f"credential {idx} supersedes_shared requires scope device")
             if token_sha256 in seen:
                 raise ValueError(f"credential {idx} repeats the token of credential "
                                  f"{seen[token_sha256]}")
@@ -1596,6 +1607,7 @@ class BatchCredentialStore:
                 key_id=row.get("key_id") if isinstance(row.get("key_id"), str) else None,
                 device_id=device_id,
                 legacy_shared=legacy_shared,
+                supersedes_shared=supersedes_shared,
             )
             out.append((token_sha256, cred))
         return cls(out, shared_mode=shared_mode)

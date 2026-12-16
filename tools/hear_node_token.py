@@ -134,12 +134,19 @@ def _require_token(node: str, store: str) -> Dict[str, str]:
 # --------------------------------------------------------------------- what the receivers check
 
 def credentials_doc(site: str, nodes: Iterable[str], *, store: str = STORE_DIR,
-                    keep_shared: Optional[str] = None) -> dict:
+                    keep_shared: Optional[str] = None,
+                    supersede: Iterable[str] = ()) -> dict:
     """hear_rx's credential file: the legacy shared row(s) kept, one device row per node.
 
     Every site-scoped row of `keep_shared` is carried over (hash only, as it already is there)
-    and marked legacy_shared, so hear_rx accepts it only for devices with no token of their own.
+    and marked legacy_shared. The shared token stays valid for every node except those in
+    `supersede`: name a node there only once the node itself holds its own token.
     """
+    nodes = list(nodes)
+    supersede = set(supersede)
+    if supersede - set(nodes):
+        raise TokenError("--supersede names %s, which this file gives no token"
+                         % ", ".join(sorted(supersede - set(nodes))))
     rows: List[dict] = []
     if keep_shared:
         with open(keep_shared, encoding="utf-8") as f:
@@ -160,6 +167,7 @@ def credentials_doc(site: str, nodes: Iterable[str], *, store: str = STORE_DIR,
             "permissions": list(PERMISSIONS),
             "key_id": values.get("HEAR_PUSH_KEY_ID") or "node:%s" % node,
             "token_sha256": token_sha256(values["HEAR_PUSH_TOKEN"]),
+            "supersedes_shared": node in supersede,
         })
     hashes = [r["token_sha256"] for r in rows]
     if len(set(hashes)) != len(hashes):
@@ -321,6 +329,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("nodes", nargs="+")
     p.add_argument("--site", required=True)
     p.add_argument("--keep-shared", metavar="CREDENTIALS_JSON")
+    p.add_argument("--supersede", metavar="NODE", action="append", default=[],
+                   help="refuse the shared token for this node (only once it holds its own)")
     p = sub.add_parser("lambda-map")
     p.add_argument("nodes", nargs="+")
     p = sub.add_parser("check")
@@ -345,7 +355,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             set_over_net(a.node, a.net, admin_token=admin, store=a.store)
             print("hear_node_token: %s confirmed its own push token" % a.node, file=sys.stderr)
         elif a.cmd == "credentials":
-            doc = credentials_doc(a.site, a.nodes, store=a.store, keep_shared=a.keep_shared)
+            doc = credentials_doc(a.site, a.nodes, store=a.store, keep_shared=a.keep_shared,
+                                  supersede=a.supersede)
             sys.stdout.write(json.dumps(doc, sort_keys=True, indent=2) + "\n")
         elif a.cmd == "lambda-map":
             sys.stdout.write(json.dumps(lambda_map(a.nodes, store=a.store), sort_keys=True,
