@@ -3272,7 +3272,7 @@ static void spool_pump() {
   if (!spool_enabled || !sta_ok || WiFi.status() != WL_CONNECTED || !spool_backlog_records) return;
   if (!push_token_runtime()[0]) return;
   if (!spool_next_send_ms) spool_schedule_send(HEAR_SPOOL_FLUSH_MS);
-  if ((int32_t)(millis() - spool_next_send_ms) < 0 && spool_backlog_records < HEAR_SPOOL_BATCH_MAX_ITEMS)
+  if (!hear_spool_send_due(millis(), spool_next_send_ms, spool_backlog_records, spool_failures))
     return;
   hear_spool_batch_plan_t plan = {};
   size_t body_len = 0, receipt_len = 0;
