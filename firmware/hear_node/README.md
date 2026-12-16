@@ -882,6 +882,7 @@ to its own fallback AP; its AP password is printed on USB serial, never in `/log
 | `GET /log` | the boot log, from a 6 kB RAM ring |
 | `POST /reboot` | restart. POST only, so a link prefetcher cannot reboot a node by looking at it |
 | `POST /update` | firmware, `curl -F firmware=@<bin>` |
+| `POST /prov/push-token` | replace only the push token: body `ptoken=<hex> crc=<8 hex>` (`tools/hear_node_token.py set --net`); NVS `ptoken` only, no reboot; answers the token's sha256, never the token. 409 with a compiled-in push token or no NVS record. USB: `PROV SET ptoken=<hex> crc=<8 hex>` -> `PROV OK ptoken sha256=<64 hex>` |
 | `GET /sd?file=/scene.csv&tail=N` | any file off the card |
 | `GET /audio` | what the PSRAM ring currently holds, as JSON |
 | `GET /audio?from=<utc_us>&dur=<s>` | that window of raw PCM as a WAV |

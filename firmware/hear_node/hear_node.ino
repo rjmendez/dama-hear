@@ -43,6 +43,7 @@
 #include <Preferences.h>
 #include "clip_upload.h"
 #include "clip_push.h"
+#include "hear_ptoken.h"
 #include "sd_retention_policy.h"
 #include "mic_diagnostics.h"
 #include "gps_silence.h"
@@ -303,6 +304,42 @@ static const char *runtime_secret_src(const char *nvs_value, const char *compile
   if (nvs_value && nvs_value[0]) return "nvs";
   if (compiled_value && compiled_value[0]) return "compiled";
   return "missing";
+}
+
+// The first 8 hex of sha256(push token in use), "" when none: lets fleet tooling see WHICH
+// credential a node holds (tools/hear_node_token.py) without the token leaving the node.
+static void push_token_sha8(char out[9]) {
+  const char *t = push_token_runtime();
+  out[0] = 0;
+  if (!t[0]) return;
+  char hex[65];
+  hear_sha256_hex_of((const uint8_t *)t, strlen(t), hex);
+  memcpy(out, hex, 8);
+  out[8] = 0;
+}
+
+// Replace ONLY the push token: NVS hear_prov/ptoken (no clear(), nothing else touched) and the
+// running value, so the next push uses it; no reboot. NULL on success with sha_hex filled, else
+// why. `status` gets the HTTP code to answer with.
+static const char *push_token_set(const char *tok, char sha_hex[65], int *status) {
+  if (HEAR_PUSH_TOKEN[0]) {
+    *status = 409;
+    return "this image has a compiled-in push token, which wins at every boot";
+  }
+  if (!prov_nvs) {
+    *status = 409;
+    return "no NVS record on this node to update: enroll it over USB first";
+  }
+  Preferences pr;
+  bool ok = pr.begin("hear_prov", false);
+  ok = ok && pr.putString("ptoken", tok) == strlen(tok);
+  pr.end();
+  if (!ok) { *status = 500; return "the NVS write failed"; }
+  snprintf(prov.push_token, sizeof prov.push_token, "%s", tok);
+  hear_sha256_hex_of((const uint8_t *)tok, strlen(tok), sha_hex);
+  logf("prov  push token replaced (sha256 %.8s...)\n", sha_hex);
+  *status = 200;
+  return NULL;
 }
 #define AP_SSID   "dama-hear-node"
 
@@ -4470,6 +4507,8 @@ static double measured_fs() {
 // the joined access point are left out (pos null, bssid ""): fleet health tooling reads /status
 // without a token and needs neither.
 static String status_json(bool full) {
+  char push_sha8[9];
+  push_token_sha8(push_sha8);
   double fs = measured_fs();
   uint32_t esp_n = 0; double esp_ppm = esp_clock_ppm(&esp_n);
   int64_t utc_now = 0; uint64_t nowl = (uint64_t)esp_timer_get_time();
@@ -4534,9 +4573,10 @@ static String status_json(bool full) {
     // the same binary as its neighbours -- is asked of the whole fleet at once.
     // ⚠️wifi_configured means HAS CREDENTIALS, NOT A LINK STATE: false is a node that can only
     // ever be its own AP. prov says where they came from; nvs:true is what a release image needs.
-    "{\"node\":\"%s\",\"class\":\"%s\",\"fw\":\"%s\",\"wifi_configured\":%s,"
+    "{\"node\":\"%s\",\"class\":\"%s\",\"fw\":\"%s\",\"caps\":[\"prov_push_token_v1\"],"
+    "\"wifi_configured\":%s,"
     "\"prov\":{\"src\":\"%s\",\"nets\":%d,\"nvs\":%s,\"loaded\":%s},"
-    "\"auth\":{\"push\":{\"configured\":%s,\"src\":\"%s\",\"last_code\":%d,"
+    "\"auth\":{\"push\":{\"configured\":%s,\"src\":\"%s\",\"sha256_8\":\"%s\",\"last_code\":%d,"
       "\"last_attempt_s\":%lu,\"last_ok_s\":%lu},"
       "\"admin\":{\"configured\":%s,\"src\":\"%s\",\"ota_recovery_open\":%s}},"
     "\"selftest\":{\"mic\":\"%s\",\"mic_state\":\"%s\",\"mic_reason\":\"%s\","
@@ -4635,7 +4675,7 @@ static String status_json(bool full) {
     node_id, node_class, FW_BUILD, prov.n > 0 ? "true" : "false",
     prov_src, prov.n, prov_nvs ? "true" : "false", prov_loaded ? "true" : "false",
     push_token_runtime()[0] ? "true" : "false",
-    runtime_secret_src(prov.push_token, HEAR_PUSH_TOKEN), push_last_code,
+    runtime_secret_src(prov.push_token, HEAR_PUSH_TOKEN), push_sha8, push_last_code,
     (unsigned long)push_last_attempt_s, (unsigned long)push_last_ok_s,
     admin_token_runtime()[0] ? "true" : "false",
     runtime_secret_src(prov.admin_token, HEAR_ADMIN_TOKEN),
@@ -6104,6 +6144,26 @@ void setup() {
   //   curl -X POST 'http://<ip>/gate?floor=300'              # this boot only
   //   curl -X POST 'http://<ip>/gate?floor=300&persist=1'    # and across reboots
   //   curl -X POST 'http://<ip>/gate?reset=1'                # back to the compiled-in default
+  // Replace only the push token (docs/hear-node-push-tokens.md). Admin token in X-Hear-Auth (the
+  // middleware refuses anything else); body text/plain "ptoken=<hex> crc=<8 hex>" (hear_ptoken.h).
+  // The token is never echoed: the answer is its sha256.
+  http.on("/prov/push-token", HTTP_POST, []() {
+    HEAR_REQUIRE_AUTH();
+    static char tok[HEAR_PROV_TOKEN_MAX + 1];
+    char sha[65], msg[160];
+    int status = 400;
+    String body = http.arg("plain");
+    const char *why = hear_ptoken_parse(body.c_str(), body.length(), tok, sizeof tok);
+    if (!why) why = push_token_set(tok, sha, &status);
+    memset(tok, 0, sizeof tok);
+    if (why) {
+      snprintf(msg, sizeof msg, "{\"error\":\"%s\"}", why);
+      http.send(status, "application/json", msg);
+      return;
+    }
+    snprintf(msg, sizeof msg, "{\"push\":{\"src\":\"nvs\",\"sha256\":\"%s\"}}", sha);
+    http.send(200, "application/json", msg);
+  });
   http.on("/gate", HTTP_POST, []() {
     HEAR_REQUIRE_AUTH();
     if (http.hasArg("reset")) {
@@ -6737,6 +6797,17 @@ static void prov_serial_line(const char *s) {
                   admin_token_runtime()[0] ? "yes" : "no", FW_BUILD,
                   sta_ok ? WiFi.localIP().toString().c_str() : "none",
                   selftest_mic, selftest_gps_now(), selftest_pps_now(), selftest_wifi_now());
+    return;
+  }
+  if (hear_ptoken_is_usb(s)) {   // single-field update: before the full-record parser
+    static char tok[HEAR_PROV_TOKEN_MAX + 1];
+    char sha[65];
+    int status = 400;
+    const char *why = hear_ptoken_parse_usb(s, tok, sizeof tok);
+    if (!why) why = push_token_set(tok, sha, &status);
+    memset(tok, 0, sizeof tok);
+    if (why) Serial.printf("PROV ERR %s\n", why);
+    else Serial.printf("PROV OK ptoken sha256=%s\n", sha);
     return;
   }
   if (strncmp(s, "PROV ", 5)) return;
