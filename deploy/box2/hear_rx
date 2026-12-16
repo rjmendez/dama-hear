@@ -14,9 +14,14 @@
 # Caps: address space (limits -v), peak RSS self-exit (--max-rss-mb, the supervisor restarts it), audio bytes
 # (--audio-cap-bytes), and the ZFS quota of the state dataset (start refuses a dataset without one, or one
 # with snapshots or auto-snapshot enabled: a snapshot would keep audio the sweep deleted).
-# Ledger (rx.sqlite3): batch events, receipts, refusals and durable records are pruned hourly past
-# hear_rx_retention_max_age_s or hear_rx_retention_max_rows per table (oldest first), but a row
-# younger than hear_rx_retention_floor_s is never deleted: the hub reads this ledger.
+# Ledger (rx.sqlite3): each table keeps its newest N rows by insertion order, pruned hourly; no
+# clock is consulted. N is sized from box2's measured inflow (2026-12-16 16:24-22:46Z: 5227 batch
+# events, 820/h mean incl. spool drains, 3584/h peak hour; 710 receipts; 0 refusals; 0 durable
+# records; 16.4 MB, ~3.1 KB per event with its outbox, promotion and receipt share):
+#   batch_events 200000   = 81 h at 3x the mean (72 h at 3x needs 177120); ~620 MB
+#   batch_receipts 30000  = 30 h at the peak-hour receipt rate (498/h) x2; 72 h at 3x mean = 24000
+#   batch_refusals 20000, durable_records 50000: none measured; bounded so a burst cannot fill
+#   the 2 G quota (hear_rx_install.sh) beside the 256 MB audio cap.
 # Credentials: one row per node (scope device, bound to its device_id) plus, during the migration,
 # the old fleet token marked legacy_shared. That one is accepted only for nodes without their own
 # token; `sysrc hear_rx_shared_credential=refuse` retires it once /healthz credentials.still_on_shared
@@ -49,9 +54,7 @@ load_rc_config $name
 : ${hear_rx_audio_cap_bytes:=268435456}
 : ${hear_rx_cpus:=1-7}                                  # CPU0 stays for interrupts, as bma_ml
 : ${hear_rx_niceness:=10}
-: ${hear_rx_retention_max_age_s:=1209600}               # ledger rows: 14 d at most ...
-: ${hear_rx_retention_max_rows:=500000}                 # ... and this many per table ...
-: ${hear_rx_retention_floor_s:=259200}                  # ... but never a row under 72 h (hub reader)
+: ${hear_rx_retention_keep:=batch_events=200000,batch_receipts=30000,batch_refusals=20000,durable_records=50000}
 : ${hear_rx_run:=/var/run}
 : ${hear_rx_log:=/var/log/hear_rx/hear_rx.log}
 
@@ -111,8 +114,7 @@ hear_rx_start() {
 		--batch-raw-dir "$hear_rx_state/raw" --pool-root "$hear_rx_state/pool" \
 		--durable-store sqlite --durable-db "$hear_rx_state/rx.sqlite3" --durable-replay-interval-s 0 \
 		--durable-prune-interval-s 3600 --durable-retention-days 14 \
-		--retention-max-age-s "$hear_rx_retention_max_age_s" --retention-max-rows "$hear_rx_retention_max_rows" \
-		--retention-floor-s "$hear_rx_retention_floor_s"
+		--retention-keep "$hear_rx_retention_keep"
 }
 
 hear_rx_stop() {

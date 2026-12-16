@@ -1308,12 +1308,13 @@ def test_rc_caps_cloudflared_itself_not_only_its_supervisor(tmp_path):
 # --------------------------------------------------------------- bounded ledger retention
 #
 # box2 runs --cache none, so nothing in rx.sqlite3 is ever cache-acknowledged and the old
-# acknowledged-only prune reclaimed nothing. These drive the store's own prune with a fixed
-# clock; a row under the floor is never deleted, by age or by the row cap.
+# acknowledged-only prune reclaimed nothing. Retention keeps the newest N rows of each table by
+# insertion order; no timestamp is read, so no clock can change what is deleted.
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
 NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+KEEP = HR.RETENTION_KEEP_MIN          # smallest N the store takes
 
 
 def _ago(**kw) -> str:
@@ -1354,211 +1355,212 @@ def _durable(store, uid: str, created_at: str) -> None:
         con.close()
 
 
-def test_rows_past_the_max_age_go_with_their_children_and_younger_rows_stay(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=True)
-    _event(store, "old", _ago(days=15))
-    _event(store, "young", _ago(days=13))
-    _event(store, "fresh", _ago(minutes=1))
-    _durable(store, "d-old", _ago(days=15))
-    _durable(store, "d-young", _ago(minutes=1))
-    got = store.prune_retention(now=NOW)
-    assert got == {"batch_events": 1, "batch_receipts": 0, "batch_refusals": 0,
-                   "durable_records": 1}
-    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == [
-        "young", "fresh"]
-    assert _ids(store, "SELECT event_id FROM batch_outbox ORDER BY event_id") == [
-        "fresh", "young"]
-    assert _ids(store, "SELECT event_id FROM batch_promotions ORDER BY event_id") == [
-        "fresh", "young"]
-    assert _ids(store, "SELECT record_uid FROM durable_records") == ["d-young"]
-    assert _ids(store, "SELECT record_uid FROM cache_attempts") == ["d-young"]
-
-
-def test_unacknowledged_durable_records_stay_when_the_cache_is_on(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=False)
-    _durable(store, "d-old", _ago(days=15))
-    got = store.prune_retention(now=NOW)
-    assert "durable_records" not in got
-    assert _ids(store, "SELECT record_uid FROM durable_records") == ["d-old"]
-
-
-def test_the_row_cap_deletes_the_oldest_rows_past_the_floor(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=0, max_rows=2, floor_s=72 * 3600,
-                              include_unacknowledged=True)
-    for n, days in enumerate((9, 8, 7, 1)):
-        _event(store, "e%d" % n, _ago(days=days))
-    got = store.prune_retention(now=NOW)
-    assert got["batch_events"] == 2
-    assert "held_batch_events" not in got
-    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == ["e2", "e3"]
-
-
-def test_the_row_cap_never_deletes_a_row_under_the_floor(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=0, max_rows=1, floor_s=72 * 3600,
-                              include_unacknowledged=True)
-    for n, hours in enumerate((71, 48, 1)):
-        _event(store, "e%d" % n, _ago(hours=hours))
-    got = store.prune_retention(now=NOW)
-    assert (got["batch_events"], got["held_batch_events"]) == (0, 2)
-    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [3]
-    health = store.retention_health()
-    assert health["last_prune"]["held_batch_events"] == 2
-    assert health["tables"]["batch_events"] == {"rows": 3, "oldest": _ago(hours=71)}
-
-
-def test_receipts_and_refusals_are_bounded_too(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=True)
-    for name, when in (("old", _ago(days=20)), ("young", _ago(days=2))):
-        store.batch_store_receipt(idempotency_scope="scope-" + name, request_fingerprint="f",
-                                  response_status=200, response_body="{}", site_id=SITE,
-                                  principal_id="p", batch_id="b", request_id="r",
-                                  idempotency_key="key-" + name)
-        store.batch_record_frame_refusal(
-            raw=name.encode(), reasons=["batch_empty"], source="batch-http", adapter="a",
-            received_at=when, batch_id=None, raw_ref=None, site_id=SITE, device_id=NODE,
-            principal_id="p", credential_scope="device", key_id=None, request_id="r-" + name)
+def _fill(store, rows, *, durable=False):
+    """Many ledger rows in one transaction (the per-row API commits each; the unit under test
+    here is the prune, not the writer). rows: [(id, stamp)], in insertion order."""
     con = sqlite3.connect(store.path)
-    con.execute("UPDATE batch_receipts SET created_at = ? WHERE idempotency_scope = ?",
-                (_ago(days=20), "scope-old"))
-    con.execute("UPDATE batch_receipts SET created_at = ? WHERE idempotency_scope = ?",
-                (_ago(days=2), "scope-young"))
-    con.commit()
-    con.close()
-    got = store.prune_retention(now=NOW)
-    assert (got["batch_receipts"], got["batch_refusals"]) == (1, 1)
-    assert _ids(store, "SELECT idempotency_key FROM batch_receipts") == ["key-young"]
-    assert _ids(store, "SELECT request_id FROM batch_refusals") == ["r-young"]
+    try:
+        if durable:
+            con.executemany(
+                "INSERT INTO durable_records (record_uid, telemetry_path, device_id, "
+                "idempotency_key, payload_json, received_at, receiver_schema_version, "
+                "created_at, durable_schema_version) VALUES (?,?,?,?,?,?,?,?,?)",
+                [(i, "hear/heartbeat", NODE, None, "{}", t, 1, t, 1) for i, t in rows])
+            con.executemany("INSERT INTO cache_attempts (record_uid, cache_target, outcome, "
+                            "created_at) VALUES (?, 'none', 'failed', ?)", rows)
+        else:
+            con.executemany(
+                "INSERT INTO batch_events (event_id, site_id, device_id, source, kind, "
+                "observed_at, received_at, dispatchable, raw_ref, envelope_json, batch_id, "
+                "item_index, principal_id, credential_scope, key_id) "
+                "VALUES (?,?,?,'node-http','detection',NULL,?,1,NULL,'{}','b',0,?,'device','k')",
+                [(i, SITE, NODE, t, "node:" + NODE) for i, t in rows])
+            con.executemany("INSERT INTO batch_outbox (event_id, state, created_at) "
+                            "VALUES (?, 'pending', ?)", rows)
+            con.executemany("INSERT INTO batch_promotions (event_id, state, created_at, "
+                            "updated_at) VALUES (?, 'skipped', ?, ?)",
+                            [(i, t, t) for i, t in rows])
+        con.commit()
+    finally:
+        con.close()
 
 
-def _sixty_day_ledger(tmp_path):
+def _bounded(tmp_path, **kw):
     store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=True)
-    for n, days in enumerate((60, 30, 2)):
-        _event(store, "e%d" % n, _ago(days=days))
-    _event(store, "now", _ago(minutes=1))
+    kw.setdefault("keep", {"batch_events": KEEP, "batch_receipts": KEEP,
+                           "batch_refusals": KEEP, "durable_records": KEEP})
+    kw.setdefault("include_unacknowledged", True)
+    store.configure_retention(**kw)
     return store
 
 
-def test_a_clock_stepped_forward_cannot_age_the_ledger_out(tmp_path):
-    store = _sixty_day_ledger(tmp_path)
-    got = store.prune_retention(now=NOW + timedelta(days=400))
-    # Ages are measured from the newest stored row, not from the jumped clock: the two rows
-    # past 14 d go, the 2-day-old and the 1-minute-old rows stay.
-    assert got["batch_events"] == 2
-    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY received_at") == ["e2", "now"]
+def test_the_oldest_rows_beyond_n_go_with_their_children_and_n_stay(tmp_path):
+    store = _bounded(tmp_path)
+    _event(store, "e00000", _ago(minutes=1))           # one through the real writer
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(1, KEEP + 3)])
+    _fill(store, [("d%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)], durable=True)
+    got = store.prune_retention()
+    assert got == {"batch_events": 3, "batch_receipts": 0, "batch_refusals": 0,
+                   "durable_records": 2}
+    kept = ["e%05d" % n for n in range(3, KEEP + 3)]
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY rowid") == kept
+    assert _ids(store, "SELECT event_id FROM batch_outbox ORDER BY event_id") == kept
+    assert _ids(store, "SELECT event_id FROM batch_promotions ORDER BY event_id") == kept
+    assert _ids(store, "SELECT record_uid FROM durable_records ORDER BY id")[:1] == ["d00002"]
+    assert _ids(store, "SELECT COUNT(*) FROM cache_attempts") == [KEEP]
+    assert store.prune_retention()["batch_events"] == 0
 
 
-def test_a_clock_behind_the_newest_row_skips_the_sweep(tmp_path):
-    store = _sixty_day_ledger(tmp_path)
-    got = store.prune_retention(now=NOW - timedelta(hours=1))
-    assert (got["batch_events"], got["skipped_batch_events"]) == (0, 1)
-    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [4]
-    assert store.prune_retention(now=NOW)["batch_events"] == 2
+def test_a_table_at_or_under_n_loses_nothing(tmp_path):
+    store = _bounded(tmp_path)
+    _fill(store, [("e%05d" % n, _ago(days=900)) for n in range(KEEP)])
+    assert store.prune_retention()["batch_events"] == 0
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
 
 
-def test_a_row_written_while_the_clock_was_slow_is_not_old(tmp_path):
-    store = _sixty_day_ledger(tmp_path)
-    # Written after the fresh row, stamped 30 days back by a slow clock since corrected.
-    _event(store, "slow", _ago(days=30))
-    got = store.prune_retention(now=NOW)
-    assert got["batch_events"] == 2
-    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY event_id") == [
-        "e2", "now", "slow"]
+STAMPS = {
+    "all recent": lambda n: _ago(minutes=1),
+    "all ancient": lambda n: "1970-01-01T00:00:00Z",
+    "far future": lambda n: "2427-01-01T00:00:00Z",
+    "reversed": lambda n: _ago(days=n),
+    "jumping": lambda n: (_ago(days=-400) if n % 3 == 0 else _ago(days=400)),
+    "not a timestamp": lambda n: "garbage-%d" % n,
+}
 
 
-def _five_old_rows(tmp_path, **kw):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                              include_unacknowledged=True, sweep_limit=2, **kw)
-    for n in range(5):
-        _event(store, "old%d" % n, _ago(days=20 + n))
-    _event(store, "now", _ago(minutes=1))
+def test_no_timestamp_value_changes_what_is_deleted(tmp_path):
+    survivors = {}
+    for name, stamp in STAMPS.items():
+        store = _bounded(tmp_path / name.replace(" ", "-"))
+        _fill(store, [("e%05d" % n, stamp(n)) for n in range(KEEP + 7)])
+        _fill(store, [("d%05d" % n, stamp(n)) for n in range(KEEP + 7)], durable=True)
+        got = store.prune_retention()
+        survivors[name] = (got["batch_events"], got["durable_records"],
+                           _ids(store, "SELECT event_id FROM batch_events ORDER BY rowid"),
+                           _ids(store, "SELECT record_uid FROM durable_records ORDER BY id"))
+    want = (7, 7, ["e%05d" % n for n in range(7, KEEP + 7)],
+            ["d%05d" % n for n in range(7, KEEP + 7)])
+    assert survivors == {name: want for name in STAMPS}
+
+
+def test_unacknowledged_durable_records_stay_when_the_cache_is_on(tmp_path):
+    store = _bounded(tmp_path, include_unacknowledged=False)
+    _fill(store, [("d%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)], durable=True)
+    got = store.prune_retention()
+    assert "durable_records" not in got
+    assert _ids(store, "SELECT COUNT(*) FROM durable_records") == [KEEP + 2]
+
+
+def test_a_table_not_named_is_not_bounded(tmp_path):
+    store = _bounded(tmp_path, keep={"batch_receipts": KEEP})
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)])
+    assert store.prune_retention() == {"batch_receipts": 0}
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP + 2]
+
+
+def test_receipts_and_refusals_are_bounded_too(tmp_path):
+    store = _bounded(tmp_path)
+    for n in range(2):                                 # the real writers
+        store.batch_store_receipt(idempotency_scope="scope-%05d" % n, request_fingerprint="f",
+                                  response_status=200, response_body="{}", site_id=SITE,
+                                  principal_id="p", batch_id="b", request_id="r",
+                                  idempotency_key="key-%05d" % n)
+        store.batch_record_frame_refusal(
+            raw=b"x%05d" % n, reasons=["batch_empty"], source="batch-http", adapter="a",
+            received_at=_ago(minutes=1), batch_id=None, raw_ref=None, site_id=SITE,
+            device_id=NODE, principal_id="p", credential_scope="device", key_id=None,
+            request_id="r-%05d" % n)
+    con = sqlite3.connect(store.path)
+    try:
+        con.executemany(
+            "INSERT INTO batch_receipts (idempotency_scope, request_fingerprint, response_status, "
+            "response_body, site_id, principal_id, batch_id, request_id, created_at, "
+            "idempotency_key) SELECT 'scope-' || ?, request_fingerprint, response_status, "
+            "response_body, site_id, principal_id, batch_id, request_id, created_at, 'key-' || ? "
+            "FROM batch_receipts WHERE idempotency_scope = 'scope-00001'",
+            [("%05d" % n, "%05d" % n) for n in range(2, KEEP + 1)])
+        cols = [r[1] for r in con.execute("PRAGMA table_info(batch_refusals)")]
+        sel = ", ".join("'u-' || ?" if c == "refusal_uid" else "'r-' || ?" if c == "request_id"
+                        else c for c in cols)
+        con.executemany("INSERT INTO batch_refusals (%s) SELECT %s FROM batch_refusals "
+                        "WHERE request_id = 'r-00001'" % (", ".join(cols), sel),
+                        [("%05d" % n, "%05d" % n) for n in range(2, KEEP + 1)])
+        con.commit()
+    finally:
+        con.close()
+    got = store.prune_retention()
+    assert (got["batch_receipts"], got["batch_refusals"]) == (1, 1)
+    assert _ids(store, "SELECT idempotency_key FROM batch_receipts ORDER BY rowid")[0] == (
+        "key-00001")
+    assert _ids(store, "SELECT request_id FROM batch_refusals ORDER BY rowid")[0] == "r-00001"
+
+
+def _over_by_five(tmp_path, **kw):
+    store = _bounded(tmp_path, sweep_limit=2, **kw)
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(KEEP + 5)])
     return store
 
 
 def test_each_sweep_deletes_at_most_sweep_limit_times_max_batches(tmp_path):
-    store = _five_old_rows(tmp_path, max_batches=1)
-    got = [store.prune_retention(now=NOW) for _ in range(4)]
+    store = _over_by_five(tmp_path, max_batches=1)
+    got = [store.prune_retention() for _ in range(4)]
     assert [g["batch_events"] for g in got] == [2, 2, 1, 0]
     assert [g.get("backlog_batch_events") for g in got] == [1, 1, None, None]
-    assert _ids(store, "SELECT event_id FROM batch_events") == ["now"]
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
 
 
 def test_a_sweep_runs_batches_until_it_keeps_up(tmp_path):
-    store = _five_old_rows(tmp_path)
-    got = store.prune_retention(now=NOW)
+    store = _over_by_five(tmp_path)
+    got = store.prune_retention()
     assert (got["batch_events"], got.get("backlog_batch_events")) == (5, None)
-    assert _ids(store, "SELECT event_id FROM batch_events") == ["now"]
-
-
-def test_a_forward_jump_with_one_new_write_does_not_age_out_recent_rows(tmp_path):
-    store = _sixty_day_ledger(tmp_path)
-    assert store.prune_retention(now=NOW)["batch_events"] == 2        # sets the high-water mark
-    jumped = NOW + timedelta(days=400)
-    _event(store, "after-jump", HR._iso(jumped))
-    got = store.prune_retention(now=jumped + timedelta(hours=1))
-    assert (got["batch_events"], got["clock_jump_batch_events"]) == (0, 1)
-    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY event_id") == [
-        "after-jump", "e2", "now"]
-    # Once the first post-jump row is a floor old by the new clock, every pre-jump row is at
-    # least a floor old in real time, and the sweep resumes.
-    later = store.prune_retention(now=jumped + timedelta(hours=72))
-    assert (later["batch_events"], later.get("clock_jump_batch_events")) == (2, None)
-    assert _ids(store, "SELECT event_id FROM batch_events") == ["after-jump"]
-
-
-def test_the_high_water_mark_survives_a_restart(tmp_path):
-    store = _sixty_day_ledger(tmp_path)
-    store.prune_retention(now=NOW)
-    jumped = NOW + timedelta(days=400)
-    _event(store, "after-jump", HR._iso(jumped))
-    reopened = _ledger(tmp_path)
-    reopened.configure_retention(max_age_s=14 * 86400, max_rows=0, floor_s=72 * 3600,
-                                 include_unacknowledged=True)
-    assert reopened.prune_retention(now=jumped)["clock_jump_batch_events"] == 1
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
 
 
 @pytest.mark.parametrize("kw,why", [
-    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": float("nan")},
-     "retention floor must be a finite number"),
-    ({"max_age_s": float("inf"), "max_rows": 0, "floor_s": 3600},
-     "retention max age must be a finite number"),
-    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": 3600, "sweep_limit": 0},
-     "retention sweep limit must be at least 1"),
-    ({"max_age_s": 86400 * 14, "max_rows": 0, "floor_s": 3600, "max_batches": 0},
-     "retention max batches must be at least 1"),
-    ({"max_age_s": 3600 * 24, "max_rows": 0, "floor_s": 3600 * 72},
-     "retention max age 86400 s is under the floor 259200 s"),
-    ({"max_age_s": 86400, "max_rows": 0, "floor_s": 60}, "retention floor must be at least 3600 s"),
-    ({"max_age_s": 0, "max_rows": 0, "floor_s": 3600}, "retention needs a max age or a max row"),
+    ({"keep": {"batch_events": KEEP - 1}}, "retention keep for batch_events must be an integer >= 1000"),
+    ({"keep": {"batch_events": True}}, "retention keep for batch_events must be an integer"),
+    ({"keep": {"nope": KEEP}}, "retention names unknown table"),
+    ({"keep": {}}, "retention needs at least one table=N"),
+    ({"keep": {"batch_events": KEEP}, "sweep_limit": 0}, "retention sweep limit must be at least 1"),
+    ({"keep": {"batch_events": KEEP}, "max_batches": 0}, "retention max batches must be at least 1"),
 ])
-def test_a_policy_that_could_cut_under_the_floor_or_bounds_nothing_is_refused(tmp_path, kw, why):
+def test_a_policy_that_could_empty_the_ledger_is_refused(tmp_path, kw, why):
     with pytest.raises(ValueError, match=why):
         _ledger(tmp_path).configure_retention(include_unacknowledged=True, **kw)
 
 
 def test_a_sound_policy_is_taken(tmp_path):
-    store = _ledger(tmp_path)
-    store.configure_retention(max_age_s=1209600, max_rows=500000, floor_s=259200,
-                              include_unacknowledged=True)
-    assert store.retention == {"max_age_s": 1209600.0, "max_rows": 500000,
-                               "floor_s": 259200.0, "include_unacknowledged": True,
-                               "sweep_limit": 5000, "max_batches": 50}
+    store = _bounded(tmp_path, keep={"batch_events": 200000, "batch_receipts": 30000})
+    assert store.retention == {"keep": {"batch_events": 200000, "batch_receipts": 30000},
+                               "include_unacknowledged": True, "sweep_limit": 5000,
+                               "max_batches": 50}
 
 
-def test_rc_bounds_the_ledger_with_a_72h_floor():
+@pytest.mark.parametrize("raw,want", [
+    ("batch_events=200000,batch_receipts=30000",
+     {"batch_events": 200000, "batch_receipts": 30000}),
+    ("", {}),
+])
+def test_retention_keep_parses(raw, want):
+    assert HR.parse_retention_keep(raw) == want
+
+
+@pytest.mark.parametrize("raw,why", [
+    ("batch_events", "retention keep must be table=N"),
+    ("batch_events=-5", "retention keep must be table=N"),
+    ("batch_events=1000,batch_events=2000", "retention keep names batch_events twice"),
+])
+def test_malformed_retention_keep_is_refused(raw, why):
+    with pytest.raises(ValueError, match=why):
+        HR.parse_retention_keep(raw)
+
+
+def test_rc_bounds_the_ledger_from_measured_inflow():
     args = HR.parse_args(_rc_receiver_args())
-    assert (args.retention_max_age_s, args.retention_max_rows, args.retention_floor_s) == (
-        1209600.0, 500000, 259200.0)
+    assert args.retention_keep == {"batch_events": 200000, "batch_receipts": 30000,
+                                   "batch_refusals": 20000, "durable_records": 50000}
+    # 72 h at 3x the measured 820 batch events/h (box2, 2026-12-16), with headroom.
+    assert args.retention_keep["batch_events"] > 72 * 3 * 820
     assert (args.durable_prune_interval_s, args.durable_retention_days) == (3600.0, 14)
 
 
@@ -1598,15 +1600,15 @@ def test_an_older_ledger_gains_the_key_column_and_keeps_its_rows(tmp_path):
 
 def test_healthz_reports_the_ledger_bounds(tmp_path):
     adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
-    adapter.durable_store.configure_retention(max_age_s=1209600, max_rows=500000,
-                                              floor_s=259200, include_unacknowledged=True)
+    adapter.durable_store.configure_retention(keep={"batch_events": 200000},
+                                              include_unacknowledged=True)
     with box2_server(adapter) as addr:
         status, health = _send(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n"
                                      b"Connection: close\r\n\r\n")
     assert status == 200
     ret = health["retention"]
-    assert (ret["enabled"], ret["floor_s"], ret["max_rows"]) == (True, 259200.0, 500000)
-    assert ret["tables"]["batch_events"] == {"rows": 0, "oldest": None}
+    assert (ret["enabled"], ret["keep"]) == (True, {"batch_events": 200000})
+    assert ret["tables"]["batch_events"] == {"rows": 0}
 # --------------------------------------------------------------- per-node push tokens (S1)
 #
 # The firmware's own spool batch (spoolfw, device "nyquist") and clip init (clipfw) are pushed
