@@ -1040,3 +1040,99 @@ def test_unauthenticated_clip_bodies_are_never_read(tmp_path, method, path, auth
     assert took < 2.0
     assert (good[0], good[2]["code"]) == authed          # twin: the right token gets read
     assert _files(tmp_path / "raw") == []
+
+
+# --------------------------------------------------------------- review round 2 (#297)
+
+def _with_field(wav: bytes, offset: int, fmt: str, value: int) -> bytes:
+    import struct
+    out = bytearray(wav)
+    struct.pack_into(fmt, out, offset, value)
+    return bytes(out)
+
+
+def test_canonical_clip_is_returned_unchanged():
+    wav = _noise_clip()
+    assert HR._canonical_clip_wav(wav) == (wav, None)
+
+
+@pytest.mark.parametrize("make,why", [
+    (lambda w: _with_field(w, 16, "<I", 18), "fmt_len is 18, the firmware writes 16"),
+    (lambda w: _with_field(w, 40, "<I", len(w) - 46),
+     "data_len is 479998, the firmware writes 480000"),
+    (lambda w: _with_field(_with_field(w + b"\0", 4, "<I", len(w) - 7), 40, "<I", len(w) - 43),
+     "data is 480001 B, not whole 16-bit samples"),
+])
+def test_a_header_the_firmware_never_writes_is_refused(make, why):
+    assert HR._canonical_clip_wav(make(_noise_clip())) == (b"", why)
+
+
+def test_frame_refs_find_frames_kept_under_hashed_names(tmp_path):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    frame = json.dumps({"batch_id": "b-9"}).encode()
+    for site, device in (("site box2", "dev/../x"), (SITE, NODE)):     # unsafe, then plain twin
+        rel = HR._retain_batch_bytes(adapter.raw_root, site, device, "frame-req_1", frame,
+                                     suffix="json")
+        assert adapter._frame_raw_refs(site_id=site, device_id=device, batch_id="b-9") == [
+            os.path.join(adapter.raw_root, rel)]
+        assert adapter._batch_raw_dir(site_id=site, device_id=device, batch_id="frame-req_1") \
+            == os.path.dirname(os.path.join(adapter.raw_root, rel))
+
+
+def _run_install(tmp_path, *, users_gecos=None, dataset_tag=None, opt_marker=None,
+                 etc_marker=None):
+    """hear_rx_install.sh with stub binaries. None: the thing does not exist yet. chown is the
+    first call past the user and dataset steps; its stub records and stops the script there."""
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no sh on PATH")
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    rec = 'echo "$(basename $0) $*" >> "%s"' % calls
+    _stub(bin_dir, "id", "exit %d" % (1 if users_gecos is None else 0))
+    _stub(bin_dir, "pw", 'case "$1" in\n usershow) echo "$2:*:1005:1005::0:0:%s $2:/x:/y" ;;\n'
+          ' *) %s ;;\nesac' % (users_gecos, rec))
+    _stub(bin_dir, "zfs", 'case "$1" in\n list) exit %d ;;\n get) echo "%s" ;;\n *) %s ;;\nesac'
+          % (1 if dataset_tag is None else 0, dataset_tag, rec))
+    _stub(bin_dir, "chown", rec + "\nexit 1")
+    root = tmp_path / "root"
+    for rel, marker in (("opt/hear-rx", opt_marker), ("usr/local/etc/hear_rx", etc_marker)):
+        if marker is not None:
+            (root / rel).mkdir(parents=True)
+            if marker:
+                (root / rel / ".dama-hear-rx-install").write_text(marker + "\n")
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), HEAR_RX_ROOT=str(root))
+    got = subprocess.run([sh, str(BOX2 / "hear_rx_install.sh"), "/nonexistent.tgz", "0123abcd"],
+                         capture_output=True, text=True, env=env, timeout=30)
+    return got.stdout.strip(), calls.read_text() if calls.exists() else ""
+
+
+OURS = "dama-hear-rx-install"
+
+
+@pytest.mark.parametrize("kw,why", [
+    (dict(users_gecos="Someone Else"), "user hearrx exists and is not ours"),
+    (dict(dataset_tag="-"), "zroot/hear_rx exists and is not ours"),
+    (dict(opt_marker=""), "/root/opt/hear-rx exists and is not ours"),
+    (dict(etc_marker=""), "/root/usr/local/etc/hear_rx exists and is not ours"),
+])
+def test_install_refuses_to_adopt_what_it_did_not_create(tmp_path, kw, why):
+    out, calls = _run_install(tmp_path, **kw)
+    assert (out.endswith(why), calls) == (True, "")
+
+
+def test_install_creates_tagged_users_and_dataset_when_nothing_exists(tmp_path):
+    out, calls = _run_install(tmp_path)
+    assert calls.splitlines()[:3] == [
+        "pw useradd hearrx -c %s hearrx -d /nonexistent -s /usr/sbin/nologin -w no" % OURS,
+        "pw useradd hearcf -c %s hearcf -d /nonexistent -s /usr/sbin/nologin -w no" % OURS,
+        "zfs create -o mountpoint=/var/db/hear_rx -o quota=2G -o exec=off -o setuid=off "
+        "-o devices=off -o compression=lz4 -o atime=off -o com.sun:auto-snapshot=false "
+        "-o dama:hear_rx=%s zroot/hear_rx" % OURS]
+
+
+def test_install_reuses_what_it_created_before(tmp_path):
+    out, calls = _run_install(tmp_path, users_gecos=OURS, dataset_tag=OURS, opt_marker=OURS,
+                              etc_marker=OURS)
+    assert calls.splitlines() == ["zfs set quota=2G com.sun:auto-snapshot=false zroot/hear_rx",
+                                  "chown hearrx:hearrx /var/db/hear_rx"]

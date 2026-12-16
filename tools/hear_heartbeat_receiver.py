@@ -2680,7 +2680,9 @@ class BatchIngestAdapter:
                        batch_id: Optional[str]) -> Optional[str]:
         if not site_id or not device_id or not batch_id:
             return None
-        return os.path.join(self.raw_root, "raw", site_id, device_id, batch_id)
+        # The same names _retain_batch_bytes writes under, so the same directory is found.
+        return os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                            _safe_component(device_id), _safe_component(batch_id))
 
     @staticmethod
     def _write_json(path: str, payload: Any) -> None:
@@ -2724,7 +2726,8 @@ class BatchIngestAdapter:
                         batch_id: Optional[str]) -> list[str]:
         if not site_id or not device_id or not batch_id:
             return []
-        root = os.path.join(self.raw_root, "raw", site_id, device_id)
+        root = os.path.join(self.raw_root, "raw", _safe_component(site_id),
+                            _safe_component(device_id))
         if not os.path.isdir(root):
             return []
         matches: list[str] = []
