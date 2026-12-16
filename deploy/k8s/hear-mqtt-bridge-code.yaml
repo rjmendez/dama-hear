@@ -8,7 +8,7 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: 'c1c12b8'
+    dama-hear/commit: '9a871ca'
     dama-hear/source-sha256: 'd169437437832d6999c6f697e96e3bfa95fb8035d6a0fc87e292b687930eb06a'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
