@@ -1,0 +1,110 @@
+#!/bin/sh
+# PROVIDE: hear_rx
+# REQUIRE: NETWORKING DAEMON
+# KEYWORD: shutdown
+#
+# box2 (FreeBSD): the dama-hear clip + batch receiver, tools/hear_heartbeat_receiver.py --cache none.
+# Only the Cloudflare tunnel (hear_rx_tunnel) reaches it: it binds 127.0.0.1 and refuses any other address.
+# Privacy (owner rule: no voice is kept, audio 24 h at most), all enforced by the receiver and fail-closed:
+#   - a clip is stored only after the Silero speech check finds no voice; while the model is missing, fails its
+#     sha256 here or fails its canary, every clip upload is refused (503 speech_check_unavailable);
+#   - stored and staged audio is deleted at 24 h by the receiver's own sweep, and uploads are refused while that
+#     sweep is stale or cannot delete; batch items carrying audio are refused (--batch-audio refuse).
+# Caps: address space (limits -v), peak RSS self-exit (--max-rss-mb, the supervisor restarts it), audio bytes
+# (--audio-cap-bytes), and the ZFS quota of the state dataset (start refuses a dataset without one).
+# Unprivileged user, core dumps off, umask 077, niced, own CPU set. Disabled unless hear_rx_enable=YES.
+
+. /etc/rc.subr
+
+name=hear_rx
+rcvar=hear_rx_enable
+start_cmd=hear_rx_start
+stop_cmd=hear_rx_stop
+status_cmd=hear_rx_status
+
+load_rc_config $name
+: ${hear_rx_enable:=NO}
+: ${hear_rx_app:=/opt/hear-rx/app}                     # link to app-<commit> (hear/ + tools/)
+: ${hear_rx_python:=/opt/hear-rx/runtime/bin/python}    # numpy + onnxruntime Python (-I -B wrapper)
+: ${hear_rx_model:=/opt/hear-rx/models/silero_vad.onnx}
+: ${hear_rx_model_sha256:=1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3}   # silero-vad v6.2
+: ${hear_rx_state:=/var/db/hear_rx}
+: ${hear_rx_dataset:=zroot/hear_rx}
+: ${hear_rx_credentials:=/usr/local/etc/hear_rx/credentials.json}   # sha256 of the token only
+: ${hear_rx_service_user:=hearrx}                       # rc.subr reads ${name}_user itself: not that name
+: ${hear_rx_bind:=127.0.0.1}
+: ${hear_rx_port:=5051}
+: ${hear_rx_vmem:=2560m}                                # limits -v: hard address-space cap
+: ${hear_rx_max_rss_mb:=400}
+: ${hear_rx_audio_cap_bytes:=268435456}
+: ${hear_rx_cpus:=1-7}                                  # CPU0 stays for interrupts, as bma_ml
+: ${hear_rx_niceness:=10}
+: ${hear_rx_run:=/var/run}
+: ${hear_rx_log:=/var/log/hear_rx/hear_rx.log}
+
+hear_rx_ours() {
+	f="$hear_rx_run/hear_rx.pid"
+	[ -r "$f" ] || return 1
+	case "$(ps -ww -o command= -p "$(cat "$f")" 2>/dev/null)" in "daemon: hear_rx["*) return 0 ;; esac
+	return 1
+}
+
+hear_rx_start() {
+	if hear_rx_ours; then echo "hear_rx already running"; return 1; fi
+	uid=$(id -u "$hear_rx_service_user" 2>/dev/null) || { echo "no such user: $hear_rx_service_user"; return 1; }
+	[ "$uid" -ne 0 ] || { echo "refused: $hear_rx_service_user is root"; return 1; }
+	case "$hear_rx_bind" in 127.0.0.1|::1) ;; *) echo "refused: bind $hear_rx_bind is not loopback"; return 1 ;; esac
+	q=$(zfs get -H -o value quota "$hear_rx_dataset" 2>/dev/null)
+	m=$(zfs get -H -o value mountpoint "$hear_rx_dataset" 2>/dev/null)
+	if [ -z "$q" ] || [ "$q" = none ] || [ "$q" = 0 ] || [ "$m" != "$hear_rx_state" ]; then
+		echo "refused: $hear_rx_state must be ZFS dataset $hear_rx_dataset with a quota (quota=$q mountpoint=$m)"
+		return 1
+	fi
+	[ -r "$hear_rx_credentials" ] || { echo "missing $hear_rx_credentials"; return 1; }
+	model="$hear_rx_model"
+	if [ "$(sha256 -q "$model" 2>/dev/null)" != "$hear_rx_model_sha256" ]; then
+		# Not a start failure: batches still flow. The receiver finds no model and refuses every clip.
+		echo "warning: $model missing or not sha256 $hear_rx_model_sha256: clip uploads will be refused"
+		model=/nonexistent/silero_vad.onnx
+	fi
+	for d in "$hear_rx_state/pool" "$hear_rx_state/raw" "$(dirname "$hear_rx_log")"; do
+		install -d -o "$hear_rx_service_user" -g "$hear_rx_service_user" -m 0700 "$d" || return 1
+	done
+	chown "$hear_rx_service_user:$hear_rx_service_user" "$hear_rx_state" && chmod 0700 "$hear_rx_state" || return 1
+	limits -v "$hear_rx_vmem" \
+	daemon -f -H -r -R 5 -u "$hear_rx_service_user" -t hear_rx -P "$hear_rx_run/hear_rx.pid" \
+		-p "$hear_rx_run/hear_rx.child.pid" -o "$hear_rx_log" \
+		env HEAR_SILERO_VAD_MODEL="$model" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+		/bin/sh -c 'ulimit -c 0 && umask 077 && n=$1 c=$2 && shift 2 && exec nice -n "$n" cpuset -l "$c" "$@"' sh \
+		"$hear_rx_niceness" "$hear_rx_cpus" \
+		"$hear_rx_python" "$hear_rx_app/tools/hear_heartbeat_receiver.py" \
+		--cache none --loopback-only --bind "$hear_rx_bind" --port "$hear_rx_port" \
+		--vad-engine silero --batch-audio refuse \
+		--audio-max-age-s 86400 --audio-sweep-interval-s 300 --audio-cap-bytes "$hear_rx_audio_cap_bytes" \
+		--max-rss-mb "$hear_rx_max_rss_mb" \
+		--batch-credentials-file "$hear_rx_credentials" \
+		--batch-raw-dir "$hear_rx_state/raw" --pool-root "$hear_rx_state/pool" \
+		--durable-store sqlite --durable-db "$hear_rx_state/rx.sqlite3" --durable-replay-interval-s 0 \
+		--durable-prune-interval-s 3600 --durable-retention-days 14
+}
+
+hear_rx_stop() {
+	hear_rx_ours || { echo "hear_rx not running"; return 0; }
+	kill "$(cat "$hear_rx_run/hear_rx.pid")"
+	n=0
+	while hear_rx_ours && [ $n -lt 20 ]; do sleep 0.5; n=$((n + 1)); done
+	hear_rx_ours && { echo "hear_rx did not stop"; return 1; }
+	return 0
+}
+
+hear_rx_status() {
+	if hear_rx_ours; then
+		echo "hear_rx running as pid $(cat "$hear_rx_run/hear_rx.child.pid" 2>/dev/null)"
+		fetch -q -T 3 -o - "http://$hear_rx_bind:$hear_rx_port/healthz" 2>/dev/null; echo
+		return 0
+	fi
+	echo "hear_rx is not running"
+	return 1
+}
+
+run_rc_command "$1"

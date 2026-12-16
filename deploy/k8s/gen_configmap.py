@@ -186,6 +186,7 @@ HEARTBEAT_CODE = [
     # imports it unconditionally at module load, so omitting it here is an import-time crash
     # in the cluster only, exactly the failure mode this script exists to make impossible.
     ("hear_ingest_clipupload.py", "hear/ingest/clipupload.py"),
+    ("hear_ingest_audio_guard.py", "hear/ingest/audio_guard.py"),
     # The batch promotion lane imports privacy modules lazily so hear-mqtt-bridge does not pay
     # their numpy/model closure, but hear-heartbeat *does* need the same package fragments the
     # drain ships once a clip-bearing batch arrives.
@@ -212,6 +213,7 @@ MQTT_BRIDGE_CODE = [
     # See HEARTBEAT_CODE above: tools/hear_heartbeat_receiver.py imports this unconditionally,
     # and this bundle ships that same receiver module.
     ("hear_ingest_clipupload.py", "hear/ingest/clipupload.py"),
+    ("hear_ingest_audio_guard.py", "hear/ingest/audio_guard.py"),
     ("tools_hear_heartbeat_receiver.py", "tools/hear_heartbeat_receiver.py"),
     ("tools_hear_mqtt_bridge.py", "tools/hear_mqtt_bridge.py"),
 ]

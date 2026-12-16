@@ -435,6 +435,40 @@ def audio_bytes(root: str) -> int:
     return sum(f["bytes"] for f in _audio_files(root))
 
 
+def expire(root: str, max_age_s: float, now: float) -> Dict[str, Any]:
+    """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
+
+    The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
+    Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
+    A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
+    instead of believing the tree is clean.
+    """
+    out: Dict[str, Any] = {"files_deleted": 0, "bytes_deleted": 0, "failed": 0}
+    out.update(sweep_tmp(root, now, older_than_s=max_age_s))
+    gone: List[str] = []
+    for f in _audio_files(root):
+        if now - f["mtime"] <= max_age_s:
+            continue
+        try:
+            os.remove(f["path"])
+        except FileNotFoundError:
+            continue
+        except OSError:
+            out["failed"] += 1
+            continue
+        out["files_deleted"] += 1
+        out["bytes_deleted"] += f["bytes"]
+        gone.append(f["basename"])
+    rows = []
+    for row in rows_for_basenames(root, gone).values():
+        r = dict(row)
+        r["audio_expired_at"] = now
+        rows.append(r)
+    if rows:
+        append_index(root, rows)
+    return out
+
+
 def _day_order(day: str) -> tuple:
     """Oldest UTC day first. `unanchored` sorts LAST because it has no day to compare and any
     ordering imposed on it would be a guess presented as a measurement."""

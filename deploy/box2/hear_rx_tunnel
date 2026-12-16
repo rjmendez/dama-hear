@@ -1,0 +1,82 @@
+#!/bin/sh
+# PROVIDE: hear_rx_tunnel
+# REQUIRE: NETWORKING DAEMON hear_rx
+# KEYWORD: shutdown
+#
+# box2: the cloudflared connector for the remotely-managed tunnel `hear-clip-ingest`
+# (hear-clip.floppydicks.net -> http://127.0.0.1:5051, ingress set in Cloudflare, not here).
+# The tunnel token lives in a root-owned 0600 file. This script (root) reads it into TUNNEL_TOKEN in its own
+# environment, which daemon(8) passes to cloudflared; it never appears on a command line or in a log.
+# cloudflared runs as its own unprivileged user, no autoupdate, metrics on loopback, GOMEMLIMIT plus a hard
+# address-space cap. Disabled unless hear_rx_tunnel_enable=YES.
+
+. /etc/rc.subr
+
+name=hear_rx_tunnel
+rcvar=hear_rx_tunnel_enable
+start_cmd=hear_rx_tunnel_start
+stop_cmd=hear_rx_tunnel_stop
+status_cmd=hear_rx_tunnel_status
+
+load_rc_config $name
+: ${hear_rx_tunnel_enable:=NO}
+: ${hear_rx_tunnel_bin:=/usr/local/bin/cloudflared}
+: ${hear_rx_tunnel_token_file:=/usr/local/etc/hear_rx/tunnel.token}
+: ${hear_rx_tunnel_service_user:=hearcf}
+: ${hear_rx_tunnel_metrics:=127.0.0.1:5052}
+: ${hear_rx_tunnel_vmem:=1536m}
+: ${hear_rx_tunnel_gomemlimit:=128MiB}
+: ${hear_rx_tunnel_run:=/var/run}
+: ${hear_rx_tunnel_log:=/var/log/hear_rx_tunnel/tunnel.log}
+
+hear_rx_tunnel_ours() {
+	f="$hear_rx_tunnel_run/hear_rx_tunnel.pid"
+	[ -r "$f" ] || return 1
+	case "$(ps -ww -o command= -p "$(cat "$f")" 2>/dev/null)" in "daemon: hear_rx_tunnel["*) return 0 ;; esac
+	return 1
+}
+
+hear_rx_tunnel_start() {
+	if hear_rx_tunnel_ours; then echo "hear_rx_tunnel already running"; return 1; fi
+	uid=$(id -u "$hear_rx_tunnel_service_user" 2>/dev/null) || { echo "no such user: $hear_rx_tunnel_service_user"; return 1; }
+	[ "$uid" -ne 0 ] || { echo "refused: $hear_rx_tunnel_service_user is root"; return 1; }
+	t="$hear_rx_tunnel_token_file"
+	[ -f "$t" ] && [ "$(stat -f '%u %Lp' "$t")" = "0 600" ] || { echo "refused: $t must exist, root-owned, mode 0600"; return 1; }
+	install -d -o "$hear_rx_tunnel_service_user" -g "$hear_rx_tunnel_service_user" -m 0700 "$(dirname "$hear_rx_tunnel_log")" 2>/dev/null ||
+		[ -d "$(dirname "$hear_rx_tunnel_log")" ] || return 1
+	touch "$hear_rx_tunnel_log" && chown "$hear_rx_tunnel_service_user" "$hear_rx_tunnel_log" && chmod 0600 "$hear_rx_tunnel_log" || return 1
+	TUNNEL_TOKEN=$(cat "$t") || return 1
+	[ -n "$TUNNEL_TOKEN" ] || { echo "refused: $t is empty"; return 1; }
+	export TUNNEL_TOKEN
+	GOMEMLIMIT="$hear_rx_tunnel_gomemlimit" limits -v "$hear_rx_tunnel_vmem" \
+	daemon -f -H -r -R 10 -u "$hear_rx_tunnel_service_user" -t hear_rx_tunnel \
+		-P "$hear_rx_tunnel_run/hear_rx_tunnel.pid" -p "$hear_rx_tunnel_run/hear_rx_tunnel.child.pid" \
+		-o "$hear_rx_tunnel_log" \
+		/bin/sh -c 'ulimit -c 0 && exec "$@"' sh \
+		"$hear_rx_tunnel_bin" tunnel --no-autoupdate --edge-ip-version 4 \
+		--metrics "$hear_rx_tunnel_metrics" --loglevel info run
+	rc=$?
+	unset TUNNEL_TOKEN
+	return $rc
+}
+
+hear_rx_tunnel_stop() {
+	hear_rx_tunnel_ours || { echo "hear_rx_tunnel not running"; return 0; }
+	kill "$(cat "$hear_rx_tunnel_run/hear_rx_tunnel.pid")"
+	n=0
+	while hear_rx_tunnel_ours && [ $n -lt 20 ]; do sleep 0.5; n=$((n + 1)); done
+	hear_rx_tunnel_ours && { echo "hear_rx_tunnel did not stop"; return 1; }
+	return 0
+}
+
+hear_rx_tunnel_status() {
+	if hear_rx_tunnel_ours; then
+		echo "hear_rx_tunnel running as pid $(cat "$hear_rx_tunnel_run/hear_rx_tunnel.child.pid" 2>/dev/null)"
+		fetch -q -T 3 -o - "http://$hear_rx_tunnel_metrics/ready" 2>/dev/null; echo
+		return 0
+	fi
+	echo "hear_rx_tunnel is not running"
+	return 1
+}
+
+run_rc_command "$1"

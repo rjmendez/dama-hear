@@ -192,7 +192,10 @@ def test_the_image_entrypoint_serves_the_probe_the_manifest_polls(receiver):
     assert body["status"] == "ok"
     assert body["service"] == "hear-heartbeat-receiver"
     # The shape the operator compares before and after the cutover, per gate 1.
-    assert set(body) == {"status", "service", "redis_target", "durable_store", "refusals"}
+    assert set(body) == {"status", "service", "redis_target", "durable_store", "refusals",
+                         "privacy"}
+    assert set(body["privacy"]) == {"speech_check", "audio_retention", "counters", "batch_audio"}
+    assert body["privacy"]["audio_retention"]["max_age_s"] == 86400.0
     assert body["durable_store"]["backend"] == "sqlite"
 
 

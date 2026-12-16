@@ -127,7 +127,7 @@ spec:
                   if [ ! -f "$MODEL" ]; then
                     echo "fetching silero_vad.onnx"
                     mkdir -p /pool/models
-                    python3 -c "import urllib.request; urllib.request.urlretrieve('https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx', '$MODEL.tmp')"
+                    python3 -c "import urllib.request; urllib.request.urlretrieve('https://raw.githubusercontent.com/snakers4/silero-vad/v6.2/src/silero_vad/data/silero_vad.onnx', '$MODEL.tmp')"
                     echo "$MODEL_SHA256  $MODEL.tmp" | sha256sum -c - >/dev/null
                     mv "$MODEL.tmp" "$MODEL"
                   fi
