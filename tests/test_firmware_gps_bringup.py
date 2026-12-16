@@ -192,7 +192,9 @@ def test_ubx_silence_excludes_the_seconds_a_probe_took_the_uart_away():
     """A bring-up sweep detaches the UART for ~11 s on purpose. Charging a diagnostic's own
     disturbance as an outage is what once made this node report a 3.95 SECOND pps spread; every
     probe route in this file already declares its disturbance, and so must this counter."""
+    # The arithmetic is executed in test_firmware_gps_silence.py; this guards the wiring.
     src = _source()
-    i = src.index("ubx_silent_run += span")
-    blk = src[i - 500:i]
-    assert "!probed" in blk, "the silence counter must exclude probed seconds"
+    call = re.search(r"gps_silence_step\(([^;]*)\);", src)
+    assert call, "the silence counter is no longer charged through gps_silence.h"
+    assert re.search(r"\bprobed\s*$", call.group(1).strip()), (
+        "the silence counter must be told which seconds a probe disturbed")
