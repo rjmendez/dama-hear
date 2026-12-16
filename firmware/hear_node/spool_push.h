@@ -22,6 +22,27 @@
 #define HEAR_SPOOL_IDEMPOTENCY_KEY_MAX 128u
 #define HEAR_SPOOL_EVENT_JSON_MAX 1024u
 
+// Records a segment still holds above the acknowledged watermark, from the segment's own
+// (first_seq, last_seq, records) and nothing else. Sequence numbers in a segment rise one per
+// record; a record skipped as corrupt leaves a gap, so the partial case is capped at `records`.
+// The backlog is the SUM of this over the segment list, recomputed, never carried as a running
+// counter: the counter undercounted (nyquist 2026-12-16: a batch declared backlog=3 while carrying
+// 8, and seg-0001-0040 kept 2 records that were never sent because the clamped counter read 0).
+static inline uint32_t hear_spool_unacked_in_segment(uint32_t first_seq, uint32_t last_seq,
+                                                     uint32_t records, uint32_t acked_seq) {
+  if (last_seq <= acked_seq) return 0u;
+  if (first_seq > acked_seq) return records;
+  uint32_t above = last_seq - acked_seq;
+  return above < records ? above : records;
+}
+
+// The oldest sequence a segment holds above the watermark (0 when it holds none).
+static inline uint32_t hear_spool_oldest_unacked_in_segment(uint32_t first_seq, uint32_t last_seq,
+                                                            uint32_t records, uint32_t acked_seq) {
+  if (!hear_spool_unacked_in_segment(first_seq, last_seq, records, acked_seq)) return 0u;
+  return first_seq > acked_seq ? first_seq : acked_seq + 1u;
+}
+
 typedef struct {
   uint32_t first_seq;
   uint32_t last_seq;

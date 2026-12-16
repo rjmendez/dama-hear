@@ -9,6 +9,10 @@ one `http.on(...)` registration's braces-balanced body, comments stripped, never
 import re
 from pathlib import Path
 
+import pytest
+
+from tests import hear_auth_lib as HA
+
 ROOT = Path(__file__).resolve().parents[1]
 INO = ROOT / "firmware" / "hear_node" / "hear_node.ino"
 SRC = INO.read_text()
@@ -71,38 +75,40 @@ def _full_call(marker, occurrence=0):
     return _strip_comments(SRC[i:j])
 
 
+@pytest.fixture(scope="module")
+def auth():
+    lib = HA.load()
+    if lib is None:
+        pytest.skip("no cc on PATH: hear_auth.h was NOT executed by this run")
+    return lib
+
+
 class TestHearAuthOkFailsClosed:
     def test_disabled_by_the_compile_flag_always_allows(self):
         body = _fn("hear_auth_ok")
         assert "#if !HEAR_REQUIRE_ADMIN_AUTH" in body
         assert "return true;" in body
 
-    def test_an_empty_configured_token_refuses_everything_rather_than_allow_it(self):
-        body = _fn("hear_auth_ok")
+    # Executed, not read: hear_auth_ok() hands the header to hear_auth.h's hear_token_ok().
+    def test_an_empty_configured_token_refuses_everything_rather_than_allow_it(self, auth):
         # The bug this guards against: treating "no token configured" as "auth not required".
-        # wn is the length of the CONFIGURED token; refusing when it is 0 is what makes an
-        # unconfigured build fail closed instead of open.
-        assert "if (!wn) return false;" in body
+        assert auth.w_tok(b"", b"") == 0
+        assert auth.w_tok(b"", b"guess") == 0
 
-    def test_update_has_a_tokenless_recovery_valve_but_other_routes_do_not(self):
-        body = _fn("hear_ota_auth_ok")
-        assert "if (!admin_token_runtime()[0]) return true;" in body
-        assert "return hear_auth_ok();" in body
+    def test_update_has_a_tokenless_recovery_valve_only_on_the_fallback_ap(self, auth):
+        assert auth.w_ota(0, 0, 1) == 1
+        assert auth.w_ota(0, 0, 0) == 0
 
-    def test_the_token_can_arrive_as_a_header_or_a_query_argument(self):
-        body = _fn("hear_auth_ok")
-        assert 'http.hasHeader("X-Hear-Auth")' in body
-        assert 'http.header("X-Hear-Auth")' in body
-        assert 'http.hasArg("token")' in body
-        assert 'http.arg("token")' in body
+    def test_the_token_arrives_as_a_header_and_matches_exactly(self, auth):
+        assert auth.w_hdr() == b"X-Hear-Auth"
+        assert auth.w_tok(b"tok", b"tok") == 1
+        assert auth.w_tok(b"tok", b"to") == 0
+        assert auth.w_tok(b"tok", b"tok\x00") == 1   # C string: the NUL ends it, same as the header
 
-    def test_the_compare_touches_every_byte_of_the_longer_operand(self):
-        # Not a full timing-safety proof, just the shape that avoids an early return on
-        # first-byte mismatch: `n` is the max of both lengths and the loop runs the whole way.
-        body = _fn("hear_auth_ok")
-        assert "size_t n = wn > gn ? wn : gn;" in body
-        assert "for (size_t i = 0; i < n; i++)" in body
-        assert "return diff == 0;" in body
+    def test_a_prefix_or_extension_of_the_token_is_refused(self, auth):
+        assert auth.w_tok(b"abcdef", b"abcde") == 0
+        assert auth.w_tok(b"abcdef", b"abcdefg") == 0
+        assert auth.w_tok(b"abcdef", b"abcdef") == 1
 
 
 class TestDefaultsFailClosedAtCompileTime:
@@ -264,7 +270,7 @@ class TestPucNodeAdminAuth:
         assert "if (!ota_authorized) { hear_auth_reject(); return; }" in b
 
     def test_header_collection_registered(self):
-        assert 'const char *auth_headers[] = {"X-Hear-Auth"};' in SRC
+        assert 'const char *auth_headers[] = {HEAR_AUTH_HEADER};' in SRC
         assert 'http.collectHeaders(auth_headers, 1);' in SRC
         assert 'const char *auth_headers[] = {"X-Hear-Auth"};' in self.PUC_SRC
         assert 'http.collectHeaders(auth_headers, 1);' in self.PUC_SRC
