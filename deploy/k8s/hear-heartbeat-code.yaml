@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 489788 B serialised; 490053 B of annotations against a 262144 B cap.
+# apply-mode server: 499685 B serialised; 499950 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '3cb259d'
-    dama-hear/source-sha256: '7832f31452f563d7b6f966533bdad565ed64f4bfdba0761a0753274c168b83dd'
+    dama-hear/commit: 'ac4502f'
+    dama-hear/source-sha256: '4415560e1e83018c0869f8f487f46cb767b6ea04c0bcf96d643fb65d071b767d'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '489788'
+    dama-hear/serialised-bytes: '499685'
 data:
   hear__init__.py: |
     
@@ -5821,6 +5821,13 @@ data:
     # keeps the phase-0 outbox's previous "grows forever" behavior for anyone not yet opted in.
     DURABLE_RETENTION_DAYS = int(os.environ.get("HEAR_DURABLE_RETENTION_DAYS", "30"))
     DURABLE_PRUNE_INTERVAL_S = float(os.environ.get("HEAR_DURABLE_PRUNE_INTERVAL_S", "3600"))
+    #: Bounded retention of the sqlite ledger regardless of cache acknowledgement (box2 runs --cache
+    #: none, where nothing is ever acknowledged). Off (0) unless set. A row younger than the floor is
+    #: never deleted, by age or by the row cap: readers of this ledger (the hub consumer) are promised
+    #: at least that much history.
+    RETENTION_MAX_AGE_S = float(os.environ.get("HEAR_RETENTION_MAX_AGE_S", "0"))
+    RETENTION_MAX_ROWS = int(os.environ.get("HEAR_RETENTION_MAX_ROWS", "0"))
+    RETENTION_FLOOR_S = float(os.environ.get("HEAR_RETENTION_FLOOR_S", str(72 * 3600)))
     # Refusal quarantine (R4). A message that fails validation used to leave nothing behind but a log
     # line, so a node whose firmware sends a shape this build rejects simply disappeared. Refusals are
     # recorded in their *own* table -- never in durable_records, never replayed, never published.
@@ -6356,6 +6363,24 @@ data:
                     "CREATE INDEX IF NOT EXISTS batch_promotions_state_updated "
                     "ON batch_promotions(state, updated_at, event_id)"
                 )
+                # The raw Idempotency-Key the producer sent (a node's spool key names its boot and
+                # spool sequence), so a reader can reconcile stored rows per spool sequence; the
+                # receipt's primary key is only a hash of it. Added columns, nullable: rows written
+                # before this, and an older binary rolled back onto the file, simply leave it NULL.
+                for table in ("batch_events", "batch_receipts"):
+                    cols = {row[1] for row in con.execute("PRAGMA table_info(%s)" % table)}
+                    if "idempotency_key" not in cols:
+                        con.execute("ALTER TABLE %s ADD COLUMN idempotency_key TEXT" % table)
+                con.execute("CREATE INDEX IF NOT EXISTS batch_events_received "
+                            "ON batch_events(received_at, event_id)")
+                con.execute("CREATE INDEX IF NOT EXISTS batch_events_idempotency "
+                            "ON batch_events(device_id, idempotency_key)")
+                con.execute("CREATE INDEX IF NOT EXISTS batch_receipts_created "
+                            "ON batch_receipts(created_at, idempotency_scope)")
+                con.execute("CREATE INDEX IF NOT EXISTS batch_refusals_received "
+                            "ON batch_refusals(received_at, refusal_uid)")
+                con.execute("CREATE INDEX IF NOT EXISTS durable_records_created "
+                            "ON durable_records(created_at, id)")
             self._migrate_record_uids()
     
         def _migrate_record_uids(self) -> None:
@@ -6710,18 +6735,105 @@ data:
     
         def batch_store_receipt(self, *, idempotency_scope: str, request_fingerprint: str,
                                 response_status: int, response_body: str, site_id: str,
-                                principal_id: str, batch_id: str, request_id: str) -> None:
+                                principal_id: str, batch_id: str, request_id: str,
+                                idempotency_key: Optional[str] = None) -> None:
             with self._lock, self._transaction() as con:
                 con.execute(
                     """
                     INSERT OR REPLACE INTO batch_receipts
                     (idempotency_scope, request_fingerprint, response_status, response_body, site_id,
-                     principal_id, batch_id, request_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     principal_id, batch_id, request_id, created_at, idempotency_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (idempotency_scope, request_fingerprint, response_status, response_body,
-                     site_id, principal_id, batch_id, request_id, utc_now()),
+                     site_id, principal_id, batch_id, request_id, utc_now(), idempotency_key),
                 )
+    
+        # -- bounded retention --------------------------------------------------------------------
+        #
+        # (table, time column, key column, child tables keyed by that key). Children first: the
+        # foreign keys from batch_outbox / batch_promotions to batch_events are enforced.
+        _RETAINED = (
+            ("batch_events", "received_at", "event_id", ("batch_outbox", "batch_promotions")),
+            ("batch_receipts", "created_at", "idempotency_scope", ()),
+            ("batch_refusals", "received_at", "refusal_uid", ()),
+            ("durable_records", "created_at", "record_uid", ("cache_attempts", "cache_claims")),
+        )
+    
+        def configure_retention(self, *, max_age_s: float, max_rows: int, floor_s: float,
+                                include_unacknowledged: bool) -> None:
+            """Turn on prune_retention(). Raises ValueError for a policy that could delete a row
+            younger than the floor or that bounds nothing."""
+            if floor_s < 3600:
+                raise ValueError("retention floor must be at least 3600 s, got %r" % (floor_s,))
+            if max_age_s and max_age_s < floor_s:
+                raise ValueError("retention max age %r s is under the floor %r s" % (max_age_s, floor_s))
+            if max_age_s <= 0 and max_rows <= 0:
+                raise ValueError("retention needs a max age or a max row count")
+            self.retention = {"max_age_s": float(max_age_s), "max_rows": int(max_rows),
+                              "floor_s": float(floor_s),
+                              "include_unacknowledged": bool(include_unacknowledged)}
+            self._retention_last: Dict[str, Any] = {}
+    
+        def prune_retention(self, now: Optional[datetime] = None) -> Dict[str, int]:
+            """Delete rows past the max age, then the oldest rows past the row cap, per table, never
+            a row younger than the floor. durable_records is included only when the cache is off
+            (include_unacknowledged): otherwise prune_acknowledged() owns it. Returns rows deleted
+            per table; rows the cap wanted but the floor kept are reported as held_<table>."""
+            policy = getattr(self, "retention", None)
+            if not policy:
+                return {}
+            now = now or datetime.now(timezone.utc)
+            floor_cut = _iso(now - timedelta(seconds=policy["floor_s"]))
+            age_cut = (_iso(now - timedelta(seconds=policy["max_age_s"]))
+                       if policy["max_age_s"] > 0 else None)
+            out: Dict[str, int] = {}
+            with self._lock, self._transaction() as con:
+                for table, when, key, children in self._RETAINED:
+                    if table == "durable_records" and not policy["include_unacknowledged"]:
+                        continue
+                    doomed: list[str] = []
+                    if age_cut is not None:
+                        doomed += [r[0] for r in con.execute(
+                            "SELECT %s FROM %s WHERE %s < ? AND %s < ?" % (key, table, when, when),
+                            (age_cut, floor_cut))]
+                    held = 0
+                    if policy["max_rows"] > 0:
+                        total = con.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+                        excess = total - len(doomed) - policy["max_rows"]
+                        if excess > 0:
+                            gone = set(doomed)
+                            extra = [r[0] for r in con.execute(
+                                "SELECT %s FROM %s WHERE %s < ? ORDER BY %s, %s LIMIT ?"
+                                % (key, table, when, when, key),
+                                (floor_cut, excess + len(gone)))
+                                if r[0] not in gone][:excess]
+                            doomed += extra
+                            held = excess - len(extra)
+                    for start in range(0, len(doomed), 500):
+                        part = doomed[start:start + 500]
+                        marks = ",".join("?" for _ in part)
+                        for child in children:
+                            con.execute("DELETE FROM %s WHERE %s IN (%s)" % (child, key, marks), part)
+                        con.execute("DELETE FROM %s WHERE %s IN (%s)" % (table, key, marks), part)
+                    out[table] = len(doomed)
+                    if held:
+                        out["held_" + table] = held
+            self._retention_last = {"at": _iso(now), **out}
+            return out
+    
+        def retention_health(self) -> Dict[str, Any]:
+            policy = getattr(self, "retention", None)
+            if not policy:
+                return {"enabled": False}
+            with self._lock, self._reading() as con:
+                rows = {}
+                for table, when, _key, _children in self._RETAINED:
+                    count, oldest = con.execute(
+                        "SELECT COUNT(*), MIN(%s) FROM %s" % (when, table)).fetchone()
+                    rows[table] = {"rows": int(count), "oldest": oldest}
+            return {"enabled": True, **policy, "tables": rows,
+                    "last_prune": dict(getattr(self, "_retention_last", {}))}
     
         def batch_lookup_promotion(self, event_id: str) -> Optional[StoredBatchPromotion]:
             with self._lock, self._reading() as con:
@@ -6789,19 +6901,20 @@ data:
                                 kind: str, observed_at: Optional[str], received_at: str,
                                 dispatchable: bool, raw_ref: Optional[str], envelope_json: str,
                                 batch_id: str, item_index: int, principal_id: str,
-                                credential_scope: str, key_id: Optional[str]) -> bool:
+                                credential_scope: str, key_id: Optional[str],
+                                idempotency_key: Optional[str] = None) -> bool:
             with self._lock, self._transaction() as con:
                 cur = con.execute(
                     """
                     INSERT OR IGNORE INTO batch_events
                     (event_id, site_id, device_id, source, kind, observed_at, received_at,
                      dispatchable, raw_ref, envelope_json, batch_id, item_index, principal_id,
-                     credential_scope, key_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     credential_scope, key_id, idempotency_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (event_id, site_id, device_id, source, kind, observed_at, received_at,
                      1 if dispatchable else 0, raw_ref, envelope_json, batch_id, int(item_index),
-                     principal_id, credential_scope, key_id),
+                     principal_id, credential_scope, key_id, idempotency_key),
                 )
                 duplicate = cur.rowcount == 0
                 if not duplicate:
@@ -7906,6 +8019,7 @@ data:
                 cred=cred,
                 received_at=received_at,
                 request_id=request_id,
+                idempotency_key=idempotency_key,
             )
             try:
                 self._promote_results(
@@ -7950,6 +8064,7 @@ data:
                 principal_id=cred.principal_id,
                 batch_id=str(frame.get("batch_id")),
                 request_id=request_id,
+                idempotency_key=idempotency_key,
             )
             return 200, body, {"Content-Type": IB.RECEIPT_MEDIA_TYPE, "X-Request-ID": request_id}
     
@@ -8347,7 +8462,8 @@ data:
         def _persist_items(self, *, store: "SqliteDurableRecordStore", frame: Mapping[str, Any],
                            raw_messages: Sequence[Any], provisional: Sequence[IB.ItemResult],
                            cred: BatchCredential, received_at: str,
-                           request_id: str) -> list[IB.ItemResult]:
+                           request_id: str,
+                           idempotency_key: Optional[str] = None) -> list[IB.ItemResult]:
             results: list[IB.ItemResult] = []
             batch_id = str(frame.get("batch_id"))
             for seed, item in zip(provisional, raw_messages):
@@ -8358,7 +8474,8 @@ data:
                 if seed.classification == IB.TRANSLATION_REQUIRED:
                     results.append(self._persist_translated_item(
                         store=store, frame=frame, item=item, seed=seed, cred=cred,
-                        received_at=received_at, raw_ref=item_raw_ref, request_id=request_id))
+                        received_at=received_at, raw_ref=item_raw_ref, request_id=request_id,
+                        idempotency_key=idempotency_key))
                     continue
                 if seed.status == "refused":
                     refused = IB.ItemResult(seed.index, "refused", event_id=None,
@@ -8383,7 +8500,7 @@ data:
                         str(envelope.get("source")), str(envelope.get("kind")),
                         envelope.get("observed_at"), received_at, accepted.dispatchable,
                         item_raw_ref, encode_json(envelope), batch_id, seed.index,
-                        cred.principal_id, cred.scope, cred.key_id)
+                        cred.principal_id, cred.scope, cred.key_id, idempotency_key=idempotency_key)
                 except sqlite3.Error:
                     results.append(IB.ItemResult(seed.index, "deferred",
                                                  reasons=["durable_store_unavailable"],
@@ -8533,7 +8650,8 @@ data:
         def _persist_translated_item(self, *, store: "SqliteDurableRecordStore",
                                      frame: Mapping[str, Any], item: Any, seed: IB.ItemResult,
                                      cred: BatchCredential, received_at: str, raw_ref: str,
-                                     request_id: str) -> IB.ItemResult:
+                                     request_id: str,
+                                     idempotency_key: Optional[str] = None) -> IB.ItemResult:
             try:
                 envelope = translate_legacy_batch_item(
                     item, frame=frame, credential=cred, received_at=received_at,
@@ -8572,7 +8690,7 @@ data:
                     str(envelope.get("source")), str(envelope.get("kind")),
                     envelope.get("observed_at"), received_at, result.dispatchable, raw_ref,
                     encode_json(envelope), str(frame.get("batch_id")), seed.index,
-                    cred.principal_id, cred.scope, cred.key_id)
+                    cred.principal_id, cred.scope, cred.key_id, idempotency_key=idempotency_key)
             except sqlite3.Error:
                 return IB.resolve_translation(seed, status="deferred",
                                               reasons=["durable_store_unavailable"],
@@ -8656,6 +8774,11 @@ data:
                     if refused:
                         logger.info("pruned %d quarantined refusal(s) older than %dd",
                                     refused, self.retention_days)
+                    prune_retention = getattr(self.store.durable_store, "prune_retention", None)
+                    if prune_retention is not None:
+                        kept = prune_retention()
+                        if any(kept.values()):
+                            logger.info("bounded retention: %s", kept)
                 except Exception:
                     logger.exception("background durable prune attempt failed")
     
@@ -8793,6 +8916,15 @@ data:
         ap.add_argument("--durable-prune-interval-s", type=float, default=DURABLE_PRUNE_INTERVAL_S,
                         help="seconds between background prune sweeps of acknowledged durable "
                              "records; <= 0 disables the background worker")
+        ap.add_argument("--retention-max-age-s", type=float, default=RETENTION_MAX_AGE_S,
+                        help="sqlite ledger: delete batch events, receipts, refusals (and, with "
+                             "--cache none, durable records) older than this; 0 = no age bound")
+        ap.add_argument("--retention-max-rows", type=int, default=RETENTION_MAX_ROWS,
+                        help="sqlite ledger: keep at most this many rows per table, oldest deleted "
+                             "first; 0 = no row bound")
+        ap.add_argument("--retention-floor-s", type=float, default=RETENTION_FLOOR_S,
+                        help="never delete a row younger than this, whatever the bounds say "
+                             "(readers of the ledger rely on it); at least 3600")
     
     
     def make_durable_store(kind: str = DURABLE_STORE,
@@ -9217,6 +9349,9 @@ data:
                     "durable_store": snapshot["durable_store"],
                     "refusals": snapshot["refusals"],
                 }
+                retention_health = getattr(store.durable_store, "retention_health", None)
+                if retention_health is not None:
+                    health["retention"] = retention_health()
                 if batch_adapter is not None:
                     health["privacy"] = batch_adapter.privacy_health()
                 self.send_json(health)
@@ -9685,6 +9820,17 @@ data:
             redis_target=target,
             durable_store=make_durable_store(args.durable_store, args.durable_db),
         )
+        if args.retention_max_age_s > 0 or args.retention_max_rows > 0:
+            if not isinstance(store.durable_store, SqliteDurableRecordStore):
+                raise SystemExit("--retention-* needs --durable-store sqlite")
+            # With --cache none nothing is ever cache-acknowledged, so prune_acknowledged() never
+            # reclaims a durable record: the bounded retention covers them too.
+            store.durable_store.configure_retention(
+                max_age_s=args.retention_max_age_s, max_rows=args.retention_max_rows,
+                floor_s=args.retention_floor_s, include_unacknowledged=not legacy_routes)
+            if args.durable_prune_interval_s <= 0 or args.durable_retention_days <= 0:
+                raise SystemExit("--retention-* runs on the prune worker: set "
+                                 "--durable-prune-interval-s and --durable-retention-days above 0")
         replay = (store.replay_pending(limit=args.durable_replay_limit) if legacy_routes
                   else {"attempted": 0, "failed": 0})
         batch_adapter = BatchIngestAdapter.from_config(
