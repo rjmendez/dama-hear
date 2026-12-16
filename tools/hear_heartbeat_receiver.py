@@ -46,8 +46,9 @@ AUTH_TOKEN = os.environ.get("HEAR_HEARTBEAT_TOKEN")
 BATCH_CREDENTIALS_FILE = os.environ.get("HEAR_BATCH_CREDENTIALS_FILE")
 BATCH_RAW_DIR = os.environ.get("HEAR_BATCH_RAW_DIR", "/state/ingest-batch/raw")
 BATCH_POOL_ROOT = os.environ.get("HEAR_BATCH_POOL_ROOT", "/pool/corpus")
-#: Which speech detector gates clip storage: auto (Silero, else band-energy), silero (Silero or
-#: nothing: clips are refused while it cannot load), band_energy. See hear/privacy/purge.py.
+#: Which speech detector gates clip storage: silero or auto (Silero or nothing: clips are refused
+#: while it cannot load; this receiver never takes auto's band-energy fallback), or band_energy
+#: (explicit only). Clips are judged at hear/privacy/purge.py's DEFAULT_THRESHOLD.
 VAD_ENGINE = (os.environ.get("HEAR_VAD_ENGINE", "auto") or "auto").strip().lower()
 #: How long a failed detector load is remembered before the next attempt.
 VAD_RETRY_S = 60.0
@@ -180,6 +181,9 @@ class BatchCredential:
     permissions: tuple[str, ...]
     key_id: Optional[str]
     device_id: Optional[str] = None
+    #: The one fleet-wide push token every node carried before per-node tokens. Site-scoped, so
+    #: the body names the device; see BatchCredentialStore.bind_shared for what it may still do.
+    legacy_shared: bool = False
 
     @property
     def site_scoped(self) -> bool:
@@ -1473,14 +1477,76 @@ class HeartbeatReceiverStore:
         }
 
 
-class BatchCredentialStore:
-    """Bearer-token lookup by token hash. The file contains hashes, never cleartext tokens."""
+SHARED_CREDENTIAL_MODES = ("accept", "refuse")
+SHARED_CREDENTIAL_MODE = (os.environ.get("HEAR_SHARED_CREDENTIAL", "accept") or "accept").strip()
 
-    def __init__(self, credentials: Sequence[tuple[str, BatchCredential]]):
+
+class BatchCredentialStore:
+    """Bearer-token lookup by token hash. The file contains hashes, never cleartext tokens.
+
+    Per-node migration. A row with `"legacy_shared": true` is the old fleet-wide push token. While
+    `shared_mode` is accept it still works, but only for a device that has no token of its own
+    (no `scope: device` row): once a node is re-provisioned, the shared token can no longer write
+    as that node (403 credential_superseded), and the node's own token can write as nothing else.
+    `shared_mode` refuse retires the shared token outright (403 credential_retired), checked from
+    the headers before any body byte is read. Which credential each device last used is kept in
+    memory and shown on /healthz, so the switch is made when no device still uses the shared one.
+    """
+
+    def __init__(self, credentials: Sequence[tuple[str, BatchCredential]],
+                 *, shared_mode: str = "accept",
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+        if shared_mode not in SHARED_CREDENTIAL_MODES:
+            raise ValueError("shared credential mode must be accept or refuse, got %r"
+                             % (shared_mode,))
         self._by_hash = dict(credentials)
+        self.shared_mode = shared_mode
+        self.enrolled_devices = frozenset(
+            c.device_id for c in self._by_hash.values() if c.scope == "device" and c.device_id)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_use: Dict[str, Dict[str, str]] = {}
+
+    def bind_shared(self, cred: BatchCredential, device_id: Any) -> Optional[str]:
+        """The device a legacy shared credential is writing as, or None for any other credential.
+
+        Raises 403 credential_superseded when that device has its own token: from then on only
+        that token can write as it. A body that names no usable device id binds nothing and the
+        route's own validation refuses it."""
+        if not cred.legacy_shared:
+            return None
+        if not isinstance(device_id, str) or not device_id:
+            return None
+        if device_id in self.enrolled_devices:
+            raise ProblemDetailError(
+                status=403, code="credential_superseded",
+                detail="this device has its own push token; the shared token may not write as it")
+        return device_id
+
+    def note_use(self, cred: BatchCredential, device_id: Any) -> None:
+        """Remember which kind of credential a device last wrote with (shown on /healthz)."""
+        if not isinstance(device_id, str) or not device_id:
+            return
+        kind = "shared" if cred.legacy_shared else cred.scope
+        with self._lock:
+            if device_id not in self._last_use and len(self._last_use) >= 4096:
+                return
+            self._last_use[device_id] = {"credential": kind,
+                                         "at": self._clock().strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    def health(self) -> Dict[str, Any]:
+        with self._lock:
+            last = {k: dict(v) for k, v in sorted(self._last_use.items())}
+        return {
+            "shared_mode": self.shared_mode,
+            "shared_configured": any(c.legacy_shared for c in self._by_hash.values()),
+            "enrolled_devices": sorted(self.enrolled_devices),
+            "still_on_shared": sorted(d for d, v in last.items() if v["credential"] == "shared"),
+            "last_use": last,
+        }
 
     @classmethod
-    def from_file(cls, path: str) -> "BatchCredentialStore":
+    def from_file(cls, path: str, *, shared_mode: str = "accept") -> "BatchCredentialStore":
         if not path or not path.strip():
             raise ValueError("HEAR_BATCH_CREDENTIALS_FILE must be set for batch ingest")
         body = Path(path).read_text(encoding="utf-8")
@@ -1489,6 +1555,8 @@ class BatchCredentialStore:
         if not isinstance(rows, list) or not rows:
             raise ValueError("batch credential store must be a non-empty credentials array")
         out: list[tuple[str, BatchCredential]] = []
+        seen: Dict[str, int] = {}
+        devices: Dict[str, int] = {}
         for idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise ValueError(f"credential {idx} must be an object")
@@ -1506,6 +1574,20 @@ class BatchCredentialStore:
                 device_id = device_id.strip()
             else:
                 device_id = None
+            legacy_shared = row.get("legacy_shared", False)
+            if not isinstance(legacy_shared, bool):
+                raise ValueError(f"credential {idx} legacy_shared must be true or false")
+            if legacy_shared and scope != "site":
+                raise ValueError(f"credential {idx} legacy_shared requires scope site")
+            if token_sha256 in seen:
+                raise ValueError(f"credential {idx} repeats the token of credential "
+                                 f"{seen[token_sha256]}")
+            seen[token_sha256] = idx
+            if device_id is not None:
+                if device_id in devices:
+                    raise ValueError(f"credential {idx} device {device_id} already has a token "
+                                     f"(credential {devices[device_id]})")
+                devices[device_id] = idx
             cred = BatchCredential(
                 principal_id=principal_id,
                 site_id=site_id,
@@ -1513,9 +1595,10 @@ class BatchCredentialStore:
                 permissions=tuple(perms),
                 key_id=row.get("key_id") if isinstance(row.get("key_id"), str) else None,
                 device_id=device_id,
+                legacy_shared=legacy_shared,
             )
             out.append((token_sha256, cred))
-        return cls(out)
+        return cls(out, shared_mode=shared_mode)
 
     def authenticate(self, authorization: Optional[str]) -> BatchCredential:
         if not isinstance(authorization, str) or not authorization.strip():
@@ -1530,6 +1613,9 @@ class BatchCredentialStore:
         if cred is None:
             raise ProblemDetailError(status=401, code="credential_missing",
                                      detail="credential is missing, invalid or expired")
+        if cred.legacy_shared and self.shared_mode == "refuse":
+            raise ProblemDetailError(status=403, code="credential_retired",
+                                     detail="the shared push token is retired; use this node's own")
         if not cred.can_ingest:
             raise ProblemDetailError(status=403, code="forbidden",
                                      detail="credential lacks ingest:write")
@@ -1585,7 +1671,16 @@ class BatchClipPromoter:
                 vad = self._vad_loader(self.vad_engine)
             else:
                 _clip_store, _node_identity, privacy_purge = self._modules()
-                vad = privacy_purge.load_vad(self.vad_engine)
+                # The threshold is hear/privacy's, passed explicitly so this receiver judges
+                # clips at the one number the privacy module defines, whatever engine loads.
+                vad = privacy_purge.load_vad(self.vad_engine,
+                                             threshold=privacy_purge.DEFAULT_THRESHOLD)
+            if self.vad_engine == "auto" and \
+                    not str(getattr(vad, "name", "")).startswith("silero"):
+                # `auto` in hear/privacy falls back to the band-energy scorer when Silero is
+                # missing. A receiver that keeps audio must not: no Silero, no clips.
+                raise BatchPromotionError("auto resolved to %s, not Silero"
+                                          % (getattr(vad, "name", None),))
         except Exception as exc:
             self._vad_error = "%s: %s" % (type(exc).__name__, exc)
             self._vad_failed_at = self._clock()
@@ -1606,6 +1701,7 @@ class BatchClipPromoter:
     def speech_check_health(self) -> Dict[str, Any]:
         return {"engine_requested": self.vad_engine,
                 "engine": getattr(self._vad, "name", None),
+                "threshold": getattr(self._vad, "threshold", None),
                 "error": self._vad_error}
 
     @staticmethod
@@ -1962,12 +2058,14 @@ class BatchIngestAdapter:
                     adapter_name: str = BATCH_ADAPTER_NAME,
                     adapter_version: str = BATCH_ADAPTER_VERSION,
                     metrics: Optional[IO.IngestMetrics] = None,
+                    shared_credential: str = SHARED_CREDENTIAL_MODE,
                     **guards: Any) -> "BatchIngestAdapter":
         load_error = None
         creds = None
         try:
             if credentials_file:
-                creds = BatchCredentialStore.from_file(credentials_file)
+                creds = BatchCredentialStore.from_file(credentials_file,
+                                                       shared_mode=shared_credential)
             else:
                 load_error = "HEAR_BATCH_CREDENTIALS_FILE is not configured"
         except Exception as exc:
@@ -2114,11 +2212,29 @@ class BatchIngestAdapter:
             raise ProblemDetailError(status=422, code="audio_not_accepted",
                                      detail="batch items may not carry audio; use the clip route")
 
+        frame_device = frame.get("device_id") if isinstance(frame, dict) else None
+        try:
+            bound_device = self._bind_shared(cred, frame_device)
+        except ProblemDetailError as exc:
+            store.batch_record_frame_refusal(
+                raw=raw, reasons=[exc.code], source="batch-http",
+                adapter=self.adapter_name, received_at=received_at,
+                batch_id=frame.get("batch_id") if isinstance(frame, dict) else None,
+                raw_ref=frame_raw_ref, site_id=cred.site_id, device_id=None,
+                principal_id=cred.principal_id, credential_scope=cred.scope,
+                key_id=cred.key_id, request_id=request_id)
+            self.metrics.observe_frame_refusal(
+                [exc.code], frame=frame, raw_body_bytes=len(raw), received_at=received_at,
+                site=cred.site_id, source="batch-http", adapter=self.adapter_name)
+            raise
+        # A shared credential writes as the one (not yet re-provisioned) device its frame
+        # names, and every item must name that device too: it is a device credential for the
+        # length of this request, never a site-wide one.
         validated = IB.validate_batch(
             frame,
-            credential_device_id=cred.device_id,
+            credential_device_id=cred.device_id or bound_device,
             credential_site_id=cred.site_id,
-            site_scoped=cred.site_scoped,
+            site_scoped=cred.site_scoped and bound_device is None,
         )
         if not validated.ok:
             code = _frame_error_status(validated.reasons)
@@ -2146,6 +2262,7 @@ class BatchIngestAdapter:
                               for row in validated.errors if row.get("path")],
             )
 
+        self._note_use(cred, frame_device)
         results = self._persist_items(
             store=store,
             frame=frame,
@@ -2154,6 +2271,7 @@ class BatchIngestAdapter:
             cred=cred,
             received_at=received_at,
             request_id=request_id,
+            identity=cred.device_id or bound_device,
         )
         try:
             self._promote_results(
@@ -2215,6 +2333,19 @@ class BatchIngestAdapter:
     def _authenticate(self, authorization: Optional[str]) -> BatchCredential:
         assert self.credential_store is not None
         return self.credential_store.authenticate(authorization)
+
+    def _bind_shared(self, cred: BatchCredential, device_id: Any) -> Optional[str]:
+        assert self.credential_store is not None
+        return self.credential_store.bind_shared(cred, device_id)
+
+    def _note_use(self, cred: BatchCredential, device_id: Any) -> None:
+        if self.credential_store is not None:
+            self.credential_store.note_use(cred, cred.device_id or device_id)
+
+    def credentials_health(self) -> Dict[str, Any]:
+        if self.credential_store is None:
+            return {"error": self.load_error or "credential store unavailable"}
+        return self.credential_store.health()
 
     def preauthenticate(self, authorization: Optional[str]) -> None:
         """Check the bearer token from the headers alone, before any body byte is read, so an
@@ -2304,10 +2435,12 @@ class BatchIngestAdapter:
         if not isinstance(body, Mapping):
             raise ProblemDetailError(status=400, code="not_an_object",
                                      detail="clip init body must be a JSON object")
+        self._bind_shared(cred, body.get("device_id"))
         credential_device_id = str(body.get("device_id")) if cred.site_scoped else cred.device_id
         reason = CU.validate_init(body, credential_device_id=credential_device_id)
         if reason is not None:
             raise ProblemDetailError(status=422, code=reason, detail="clip init was refused")
+        self._note_use(cred, body.get("device_id"))
         upload_id = str(body["upload_id"])
         gate = self._clip_gate_refusal()
         if gate is not None:
@@ -2595,7 +2728,7 @@ class BatchIngestAdapter:
     def _persist_items(self, *, store: "SqliteDurableRecordStore", frame: Mapping[str, Any],
                        raw_messages: Sequence[Any], provisional: Sequence[IB.ItemResult],
                        cred: BatchCredential, received_at: str,
-                       request_id: str) -> list[IB.ItemResult]:
+                       request_id: str, identity: Optional[str] = None) -> list[IB.ItemResult]:
         results: list[IB.ItemResult] = []
         batch_id = str(frame.get("batch_id"))
         for seed, item in zip(provisional, raw_messages):
@@ -2606,7 +2739,8 @@ class BatchIngestAdapter:
             if seed.classification == IB.TRANSLATION_REQUIRED:
                 results.append(self._persist_translated_item(
                     store=store, frame=frame, item=item, seed=seed, cred=cred,
-                    received_at=received_at, raw_ref=item_raw_ref, request_id=request_id))
+                    received_at=received_at, raw_ref=item_raw_ref, request_id=request_id,
+                    identity=identity))
                 continue
             if seed.status == "refused":
                 refused = IB.ItemResult(seed.index, "refused", event_id=None,
@@ -2781,7 +2915,8 @@ class BatchIngestAdapter:
     def _persist_translated_item(self, *, store: "SqliteDurableRecordStore",
                                  frame: Mapping[str, Any], item: Any, seed: IB.ItemResult,
                                  cred: BatchCredential, received_at: str, raw_ref: str,
-                                 request_id: str) -> IB.ItemResult:
+                                 request_id: str,
+                                 identity: Optional[str] = None) -> IB.ItemResult:
         try:
             envelope = translate_legacy_batch_item(
                 item, frame=frame, credential=cred, received_at=received_at,
@@ -2800,8 +2935,13 @@ class BatchIngestAdapter:
                 request_id=request_id)
             return refused
         verdict = EV.validate(envelope, require_event_id_match=True)
-        if not verdict.ok:
-            refused = IB.resolve_translation(seed, status="refused", reasons=verdict.reasons,
+        reasons = list(verdict.reasons)
+        if identity is not None and envelope.get("device_id") != identity:
+            # A legacy item names its own device. Bound to a device credential (its own token,
+            # or the shared one for the length of one frame), it may name only that device.
+            reasons.append("item_identity_mismatch")
+        if reasons:
+            refused = IB.resolve_translation(seed, status="refused", reasons=reasons,
                                              raw_ref=raw_ref)
             store.batch_record_item_refusal(
                 raw=_json_bytes(item), reasons=refused.reasons, source="batch-http",
@@ -3467,6 +3607,7 @@ def make_handler(store: HeartbeatReceiverStore,
             }
             if batch_adapter is not None:
                 health["privacy"] = batch_adapter.privacy_health()
+                health["credentials"] = batch_adapter.credentials_health()
             self.send_json(health)
 
         def do_POST(self) -> None:
@@ -3904,6 +4045,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     help="refuse new clips while stored audio is at or above this")
     ap.add_argument("--batch-audio", choices=("accept", "refuse"),
                     default=os.environ.get("HEAR_BATCH_AUDIO", "accept"))
+    ap.add_argument("--shared-credential", choices=SHARED_CREDENTIAL_MODES,
+                    default=SHARED_CREDENTIAL_MODE,
+                    help="the legacy_shared push token: accept (only for devices without their "
+                         "own token) or refuse (retired)")
     ap.add_argument("--max-rss-mb", type=int,
                     default=int(os.environ.get("HEAR_MAX_RSS_MB", "0")),
                     help="exit (status 75) once peak RSS passes this; 0 = off")
@@ -3940,7 +4085,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         pool_root=args.pool_root, adapter_version=BATCH_ADAPTER_VERSION,
         vad_engine=args.vad_engine, audio_max_age_s=args.audio_max_age_s,
         audio_sweep_interval_s=args.audio_sweep_interval_s,
-        audio_cap_bytes=args.audio_cap_bytes, batch_audio=args.batch_audio)
+        audio_cap_bytes=args.audio_cap_bytes, batch_audio=args.batch_audio,
+        shared_credential=args.shared_credential)
     batch_adapter.retention.start()
     speech_error = batch_adapter.promoter.speech_check_error()
     print("[hear-heartbeat] speech check engine=%s %s"
