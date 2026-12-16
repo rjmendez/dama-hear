@@ -42,6 +42,7 @@
 #include "clip_push.h"
 #include "sd_retention_policy.h"
 #include "mic_diagnostics.h"
+#include "gps_silence.h"
 #include "esp_heap_caps.h"
 
 #include <time.h>
@@ -506,6 +507,7 @@ static volatile bool     time_valid    = false;
 static volatile int32_t  last_nano     = 0;    // NAV-PVT fractional part; large = epoch not at TOS
 static volatile uint32_t time_glitch   = 0;    // labellings rejected as inconsistent (UBX NAV-PVT branch only)
 static volatile uint32_t pmtk_glitch = 0; // same check, PMTK RMC branch -- its own name, not shared
+static volatile uint32_t pmtk_rmc = 0;    // checksummed RMC sentences: the PMTK time report, fix or not
 static int64_t  prev_unix_s = 0;               // last accepted label, for the +1s/edge check
 static uint32_t prev_edge_n = 0;
 enum { CLOCK_STATE_FAULT = 0, CLOCK_STATE_DEGRADED, CLOCK_STATE_HOLDOVER, CLOCK_STATE_LOCKED };
@@ -837,6 +839,7 @@ static void pmtk_parse_rmc(const char *s) {
   if (GPS_PROTO != GPS_PMTK) return;
   if (!(s[0] == '$' && s[3] == 'R' && s[4] == 'M' && s[5] == 'C')) return;
   if (!nmea_checksum_ok(s)) return;
+  pmtk_rmc++;   // the report arrived; gps_silence.h counts these, not ubx_pvt, on a PMTK receiver
   int f = 0; const char *p = s;
   char tm[12] = {0}, dt[8] = {0};
   char status = 0;
@@ -6544,7 +6547,8 @@ void loop() {
     uint32_t up_ms = millis() - boot_ms;
     uint32_t wait = GPS_RETRY_MS[gps_retries < 4 ? gps_retries : 3];
     bool never = (nmea_valid == 0 && ubx_pvt == 0);
-    bool went_quiet = (ubx_pvt != 0 && ubx_silent_run >= 60);
+    bool went_quiet = (gps_time_reports(GPS_PROTO == GPS_PMTK, ubx_pvt, pmtk_rmc) != 0 &&
+                       ubx_silent_run >= 60);
     if ((never || went_quiet) && millis() - gps_bringup_ms > wait) {
       // The RUN is the trigger and gets cleared so one outage cannot fire every pass;
       // ubx_silent_max is the record of what happened and is never reset here.
@@ -6597,20 +6601,14 @@ void loop() {
         // them. From the outside that is indistinguishable from a node waiting for sky, which
         // is exactly why it ran 1016 s once and 1317 s another time without anyone noticing.
         // Charge the SPAN, not one second, for the same reason the sample audit below does.
-        { static uint32_t seen_pvt = 0;
-          uint32_t p = ubx_pvt;
-          if (p == seen_pvt) {
-            // `probed` seconds are excluded: a bring-up sweep detaches the UART for ~11 s on
-            // purpose, and charging its own diagnostic as an outage is how a health metric
-            // comes to read as catastrophic failure. Same exclusion as esp_clock_ppm's.
-            if (!probed) {
-              ubx_silent_s += span;
-              ubx_silent_run += span;
-              if (ubx_silent_run > ubx_silent_max) ubx_silent_max = ubx_silent_run;
-            }
-          } else {
-            seen_pvt = p; ubx_silent_run = 0;
-          }
+        // `probed` seconds are excluded: a bring-up sweep detaches the UART for ~11 s on purpose,
+        // and charging its own diagnostic as an outage is how a health metric comes to read as
+        // catastrophic failure. Same exclusion as esp_clock_ppm's. The report counter is the
+        // receiver's own (gps_silence.h): NAV-PVT on u-blox, RMC on PMTK.
+        { static volatile uint32_t seen_reports = 0;
+          gps_silence_step(&seen_reports, &ubx_silent_s, &ubx_silent_run, &ubx_silent_max,
+                           gps_time_reports(GPS_PROTO == GPS_PMTK, ubx_pvt, pmtk_rmc),
+                           span, probed);
         }
         // Only when this pass covers exactly one second does the field mean what it says. A
         // straddle leaves the previous value rather than dividing a multi-second count by a span
