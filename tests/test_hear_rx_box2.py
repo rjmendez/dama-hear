@@ -1726,7 +1726,8 @@ def test_the_credentials_file_it_builds_is_what_the_receiver_enforces(tmp_path, 
         "principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
         "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
         "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}]}), encoding="utf-8")
-    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep-shared", str(old),
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep", str(old),
+                    "--shared-key-id", "ingest-api-key",
                     "--supersede", "nyquist", "nyquist", "kasami")
     assert got.returncode == 0, got.stderr
     nyq = NT.read_store("nyquist", store)["HEAR_PUSH_TOKEN"]
@@ -1776,6 +1777,7 @@ def test_lambda_map_is_hashes_to_node_ids(tmp_path):
 
 def _health(enrolled, last):
     return {"credentials": {"enrolled_devices": enrolled, "last_use": last,
+                            "shared_devices_on_record": [],
                             "still_on_shared": sorted(k for k, v in last.items()
                                                       if v["credential"] == "shared")}}
 
@@ -1923,3 +1925,93 @@ def test_canonical_items_under_the_shared_token_may_name_only_the_frames_node(tm
     assert [(r["status"], r["reasons"]) for r in receipt["results"]] == [
         ("accepted", []), ("refused", ["item_identity_mismatch"])]
     assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")]
+
+
+def _canonical_frame(frame_device, item_devices):
+    from hear.ingest import envelope as EV
+    frame = json.loads((ROOT / "contracts" / "fixtures" / "hear.ingest.batch.v1"
+                        / "item-identity-mismatch.json").read_text(encoding="utf-8"))
+    frame.pop("credential", None)
+    frame["device_id"] = frame_device
+    for item, device in zip(frame["messages"], item_devices):
+        item["site_id"], item["device_id"] = SITE, device
+        item["event_id"] = EV.derive_event_id(item)
+    return frame
+
+
+@pytest.mark.parametrize("frame_device", ["", "   ", 7, None])
+def test_the_shared_token_with_no_frame_device_is_refused_not_left_unbound(tmp_path, spoolfw,
+                                                                         frame_device):
+    # Unbound, the shared token used to fall through to site scope and write items as any
+    # device, a superseded one included (200, both items accepted as kasami).
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    frame = _canonical_frame(frame_device, ("kasami", "kasami"))
+    with box2_server(adapter) as addr:
+        status, body = _post_batch_as(addr, json.dumps(frame).encode(), "canon.2", spoolfw,
+                                      TOKEN)
+    assert (status, body["code"]) == (422, "device_id_required")
+    assert _stored_events(adapter) == []
+
+
+def test_the_shared_token_naming_its_frame_device_still_writes(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    frame = _canonical_frame("nyquist", ("nyquist", "nyquist"))
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, json.dumps(frame).encode(), "canon.3", spoolfw,
+                                         TOKEN)
+    assert status == 200, receipt
+    assert [r["status"] for r in receipt["results"]] == ["accepted", "accepted"]
+    assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")] * 2
+
+
+def test_the_ledger_remembers_shared_writers_across_a_restart(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        assert _post_batch_as(addr, raw, key, spoolfw, TOKEN)[0] == 200
+    restarted = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    health = restarted.credentials_health()
+    assert (health["last_use"], health["shared_devices_on_record"]) == ({}, ["nyquist"])
+
+
+def test_check_refuses_while_a_silent_node_is_on_record_with_the_shared_token(tmp_path):
+    health = _health(["kasami"], {"kasami": {"credential": "device", "at": "t"}})
+    health["credentials"]["shared_devices_on_record"] = ["nyquist"]
+    got = _run_tool(tmp_path, "check", "kasami", stdin=json.dumps(health))
+    assert got.returncode == 1
+    assert got.stdout == ("not yet: nyquist has written with the shared token (ledger) and is "
+                          "not in this list\n")
+
+
+def _live_credentials(tmp_path):
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"credentials": [
+        {"principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
+         "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
+         "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()},
+        {"principal_id": "gateway:box2", "site_id": SITE, "scope": "site",
+         "permissions": ["ingest:write"], "key_id": "gateway-box2",
+         "token_sha256": "c" * 64}]}), encoding="utf-8")
+    return old
+
+
+def test_keep_marks_only_the_named_fleet_key_and_keeps_a_gateway_credential(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep",
+                    str(_live_credentials(tmp_path)), "--shared-key-id", "ingest-api-key",
+                    "nyquist")
+    assert got.returncode == 0, got.stderr
+    rows = json.loads(got.stdout)["credentials"]
+    assert [(r["principal_id"], r["scope"], r.get("legacy_shared", False)) for r in rows] == [
+        ("fleet:hear-node", "site", True), ("gateway:box2", "site", False),
+        ("node:nyquist", "device", False)]
+
+
+def test_keep_refuses_a_shared_key_id_that_is_not_there(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep",
+                    str(_live_credentials(tmp_path)), "--shared-key-id", "nope", "nyquist")
+    assert (got.returncode, got.stdout) == (2, "")
+    assert "holds no credential with key_id nope" in got.stderr

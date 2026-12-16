@@ -31,7 +31,11 @@ Both ends must accept a node's own token before that node gets it.
   `--shared-credential refuse` it gets `403 credential_retired` from the headers, before any body
   byte is read.
 
-`/healthz` `credentials` shows `enrolled_devices`, `shared_retired_for`, `still_on_shared` and each device's last
+A shared-token request that names no device (frame or clip `device_id` missing, empty or not a
+string) is refused `422 device_id_required`: the shared token is always bound to one device.
+
+`/healthz` `credentials` shows `enrolled_devices`, `shared_retired_for`, `still_on_shared`,
+`shared_devices_on_record` and each device's last
 credential kind (in memory; restarts clear it). No token or hash is shown.
 
 ## The provisioning tool
@@ -48,7 +52,9 @@ credential kind (in memory; restarts clear it). No token or hash is shown.
 - `credentials [--supersede <node>]...`, `lambda-map`: build the receiver file and the Lambda map
   from the store. Only nodes named with `--supersede` get `supersedes_shared: true`.
 - `check <node>...`: reads `/healthz` on stdin, exits 0 only when every listed node writes with
-  its own token and nobody is still on the shared one.
+  its own token, nobody is still on the shared one since the restart, and no device outside the
+  list is in the ledger as a shared-token writer (`shared_devices_on_record`, durable, so a node
+  silent since the restart still counts; it ages out with the ledger retention).
 
 ## Firmware changes needed (for the firmware agent; not made here)
 
@@ -84,7 +90,9 @@ and the shared token is refused for a node only after the node has written with 
    `hear_rx_shared_credential=accept`). The live credential file has one site row; until it is
    rebuilt nothing changes.
 2. On the operator machine: `hear_node_token.py issue <node>` for each node.
-3. Build `credentials.json` with `credentials --site <site> --keep-shared <live file> <nodes...>`
+3. Build `credentials.json` with `credentials --site <site> --keep <live file> --shared-key-id
+   <fleet key_id> <nodes...>`: every live row is kept, and only the fleet push token's row becomes
+   `legacy_shared` (a gateway's own site credential stays as it is)
    (no `--supersede` yet); install on box2 (0600, owner root, group hearrx readable),
    `service hear_rx restart`. Build `lambda-map <nodes...>` and set it as `hear_node_token_sha256`
    (owner applies). Both ends now accept each node's own token and still the shared one.

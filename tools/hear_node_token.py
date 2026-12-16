@@ -5,7 +5,8 @@
     python3 tools/hear_node_token.py set kasami --usb /dev/ttyACM0   # PROV record over USB
     python3 tools/hear_node_token.py set kasami --net <node address> # needs prov_push_token_v1
     python3 tools/hear_node_token.py credentials --site dama-hear-fleet \\
-        --keep-shared /usr/local/etc/hear_rx/credentials.json kasami ageev > credentials.json
+        --keep /usr/local/etc/hear_rx/credentials.json --shared-key-id ingest-api-key \\
+        kasami ageev > credentials.json
     python3 tools/hear_node_token.py lambda-map kasami ageev > node_tokens.json
     fetch -qo - http://127.0.0.1:5051/healthz | python3 tools/hear_node_token.py check kasami ageev
 
@@ -134,13 +135,15 @@ def _require_token(node: str, store: str) -> Dict[str, str]:
 # --------------------------------------------------------------------- what the receivers check
 
 def credentials_doc(site: str, nodes: Iterable[str], *, store: str = STORE_DIR,
-                    keep_shared: Optional[str] = None,
+                    keep: Optional[str] = None, shared_key_id: Optional[str] = None,
                     supersede: Iterable[str] = ()) -> dict:
-    """hear_rx's credential file: the legacy shared row(s) kept, one device row per node.
+    """hear_rx's credential file: the live file's rows kept, one device row per node.
 
-    Every site-scoped row of `keep_shared` is carried over (hash only, as it already is there)
-    and marked legacy_shared. The shared token stays valid for every node except those in
-    `supersede`: name a node there only once the node itself holds its own token.
+    Every row of `keep` is carried over unchanged (hashes only, as they already are there),
+    except the node rows this call replaces. Only the site row(s) whose key_id is
+    `shared_key_id` -- the fleet push token -- are marked legacy_shared; any other site
+    credential (a gateway's own) stays a full site credential. The shared token stays valid for
+    every node except those in `supersede`: name a node there only once it holds its own token.
     """
     nodes = list(nodes)
     supersede = set(supersede)
@@ -148,15 +151,27 @@ def credentials_doc(site: str, nodes: Iterable[str], *, store: str = STORE_DIR,
         raise TokenError("--supersede names %s, which this file gives no token"
                          % ", ".join(sorted(supersede - set(nodes))))
     rows: List[dict] = []
-    if keep_shared:
-        with open(keep_shared, encoding="utf-8") as f:
+    if (keep is None) != (shared_key_id is None):
+        raise TokenError("--keep and --shared-key-id go together")
+    if keep:
+        with open(keep, encoding="utf-8") as f:
             old = json.load(f)
         old_rows = old.get("credentials") if isinstance(old, dict) else old
+        marked = 0
         for row in old_rows or []:
-            if isinstance(row, dict) and row.get("scope") == "site":
-                rows.append(dict(row, legacy_shared=True))
-        if not rows:
-            raise TokenError("%s holds no site-scoped credential to keep" % keep_shared)
+            if not isinstance(row, dict):
+                raise TokenError("%s holds a credential that is not an object" % keep)
+            if row.get("scope") == "device" and row.get("device_id") in nodes:
+                continue                       # replaced by the row built below
+            if row.get("key_id") == shared_key_id:
+                if row.get("scope") != "site":
+                    raise TokenError("key_id %s in %s is not a site credential"
+                                     % (shared_key_id, keep))
+                row = dict(row, legacy_shared=True)
+                marked += 1
+            rows.append(row)
+        if not marked:
+            raise TokenError("%s holds no credential with key_id %s" % (keep, shared_key_id))
     for node in nodes:
         values = _require_token(node, store)
         rows.append({
@@ -203,6 +218,14 @@ def check(health: dict, nodes: Iterable[str]) -> List[str]:
     for node in creds.get("still_on_shared") or ():
         if node not in nodes:
             why.append("%s still writes with the shared token and is not in this list" % node)
+    # last_use only covers the time since the receiver started; a node silent since then is
+    # not safe because it is invisible. The ledger's record of shared writers is durable.
+    if "shared_devices_on_record" not in creds:
+        why.append("/healthz has no shared_devices_on_record (receiver too old to tell)")
+    for node in creds.get("shared_devices_on_record") or ():
+        if node not in nodes and node not in (creds.get("still_on_shared") or ()):
+            why.append("%s has written with the shared token (ledger) and is not in this list"
+                       % node)
     return why
 
 
@@ -328,7 +351,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("credentials")
     p.add_argument("nodes", nargs="+")
     p.add_argument("--site", required=True)
-    p.add_argument("--keep-shared", metavar="CREDENTIALS_JSON")
+    p.add_argument("--keep", metavar="CREDENTIALS_JSON",
+                   help="the live credential file: every row is kept")
+    p.add_argument("--shared-key-id", metavar="KEY_ID",
+                   help="key_id of the fleet push token in --keep; only it becomes legacy_shared")
     p.add_argument("--supersede", metavar="NODE", action="append", default=[],
                    help="refuse the shared token for this node (only once it holds its own)")
     p = sub.add_parser("lambda-map")
@@ -355,7 +381,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             set_over_net(a.node, a.net, admin_token=admin, store=a.store)
             print("hear_node_token: %s confirmed its own push token" % a.node, file=sys.stderr)
         elif a.cmd == "credentials":
-            doc = credentials_doc(a.site, a.nodes, store=a.store, keep_shared=a.keep_shared,
+            doc = credentials_doc(a.site, a.nodes, store=a.store, keep=a.keep,
+                                  shared_key_id=a.shared_key_id,
                                   supersede=a.supersede)
             sys.stdout.write(json.dumps(doc, sort_keys=True, indent=2) + "\n")
         elif a.cmd == "lambda-map":

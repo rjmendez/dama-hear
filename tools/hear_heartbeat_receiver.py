@@ -1038,6 +1038,15 @@ class SqliteDurableRecordStore(DurableRecordStore):
             con.execute("UPDATE batch_events SET envelope_json = ? WHERE event_id = ?",
                         (envelope_json, event_id))
 
+    def batch_devices_for_principals(self, principals: Sequence[str]) -> list[str]:
+        if not principals:
+            return []
+        marks = ",".join("?" for _ in principals)
+        with self._lock, self._reading() as con:
+            return [str(r[0]) for r in con.execute(
+                "SELECT DISTINCT device_id FROM batch_events WHERE principal_id IN (%s) "
+                "ORDER BY device_id" % marks, list(principals))]
+
     def batch_persist_event(self, event_id: str, site_id: str, device_id: str, source: str,
                             kind: str, observed_at: Optional[str], received_at: str,
                             dispatchable: bool, raw_ref: Optional[str], envelope_json: str,
@@ -1520,13 +1529,20 @@ class BatchCredentialStore:
         route's own validation refuses it."""
         if not cred.legacy_shared:
             return None
-        if not isinstance(device_id, str) or not device_id:
-            return None
+        if not isinstance(device_id, str) or not device_id.strip():
+            # Never fall through to site scope: unbound, the shared token could write items as
+            # any device, a superseded one included.
+            raise ProblemDetailError(
+                status=422, code="device_id_required",
+                detail="the shared token must name the one device it writes as")
         if device_id in self.shared_retired_for:
             raise ProblemDetailError(
                 status=403, code="credential_superseded",
                 detail="this device has its own push token; the shared token may not write as it")
         return device_id
+
+    def legacy_principals(self) -> list[str]:
+        return sorted({c.principal_id for c in self._by_hash.values() if c.legacy_shared})
 
     def note_use(self, cred: BatchCredential, device_id: Any) -> None:
         """Remember which kind of credential a device last wrote with (shown on /healthz)."""
@@ -2357,7 +2373,12 @@ class BatchIngestAdapter:
     def credentials_health(self) -> Dict[str, Any]:
         if self.credential_store is None:
             return {"error": self.load_error or "credential store unavailable"}
-        return self.credential_store.health()
+        health = self.credential_store.health()
+        # Durable, unlike last_use: every device the ledger holds events from under a shared
+        # credential, so a node that has been silent since the last restart still counts.
+        health["shared_devices_on_record"] = self.durable_store.batch_devices_for_principals(
+            self.credential_store.legacy_principals())
+        return health
 
     def preauthenticate(self, authorization: Optional[str]) -> None:
         """Check the bearer token from the headers alone, before any body byte is read, so an
