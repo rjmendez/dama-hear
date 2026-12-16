@@ -135,10 +135,12 @@ static bool spool_collect_batch(hear_spool_batch_plan_t *plan, size_t *n) {
 static bool spool_post_batch(const char *, size_t, const char *, int *code, size_t *len) {
   posts++; *code = post_ok ? 200 : 404; *len = 0; return post_ok;
 }
-static bool spool_apply_watermark(const hear_spool_batch_plan_t *, const uint8_t *, size_t) {
+static bool spool_apply_watermark(const hear_spool_batch_plan_t *, const uint8_t *, size_t,
+                                  uint32_t *acked) {
+  if (apply_ok) *acked = 8;
   return apply_ok;
 }
-static void spool_prune_acked_segments() { spool_backlog_records -= 8; }
+static void spool_drop_acked(uint32_t acked) { spool_backlog_records -= acked; }
 """
 
 _HARNESS_API = r"""

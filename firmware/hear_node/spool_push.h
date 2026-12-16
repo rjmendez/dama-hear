@@ -50,6 +50,31 @@ static inline bool hear_spool_send_due(uint32_t now_ms, uint32_t next_send_ms,
   return failures == 0 && backlog_records >= HEAR_SPOOL_BATCH_MAX_ITEMS;
 }
 
+// The value of one response header line if it is Content-Length ("Content-Length: 412\r", the
+// name in any case), else -1. -1 too for a value that is not a plain decimal, or is over
+// HEAR_SPOOL_CONTENT_LENGTH_MAX: the receipt reader trusts this number as the body's exact size.
+#define HEAR_SPOOL_CONTENT_LENGTH_MAX 999999999L
+static inline long hear_spool_content_length(const char *line, size_t len) {
+  static const char name[] = "content-length:";
+  size_t i = 0, digits = 0;
+  long v = 0;
+  if (!line || len < sizeof name - 1u) return -1;
+  for (i = 0; i < sizeof name - 1u; ++i) {
+    char c = line[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (c != name[i]) return -1;
+  }
+  while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+  for (; i < len && line[i] >= '0' && line[i] <= '9'; ++i) {
+    if (v > (HEAR_SPOOL_CONTENT_LENGTH_MAX - (line[i] - '0')) / 10) return -1;
+    v = v * 10 + (line[i] - '0');
+    ++digits;
+  }
+  while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+  if (!digits || i != len) return -1;
+  return v;
+}
+
 static inline int hear_spool_event_record_encode(const hear_push_event_t *ev, uint32_t seq,
                                                  char *json_out, size_t json_cap,
                                                  uint8_t *record_out, size_t record_cap) {

@@ -2938,7 +2938,10 @@ static bool spool_scan_segments(bool repair_tail) {
   if (!sd_ok || !spool_scan_buf) return false;
   spool_segment_count = 0;
   spool_backlog_records = 0;
-  spool_next_seq = 1;
+  // Never below the watermark, whatever the card holds. A drained spool has no segments left, and
+  // starting at 1 again after a reboot gave the next acked_seq records sequence numbers the
+  // watermark already covered: collect_batch skips them as acknowledged, so they were never sent.
+  spool_next_seq = spool_acked_seq + 1u;
   spool_oldest_seq = 0;
   File dir = SD.open(HEAR_SPOOL_DIR);
   if (!dir || !dir.isDirectory()) {
@@ -2975,6 +2978,11 @@ static bool spool_scan_segments(bool repair_tail) {
   spool_gen = spool_segments[spool_segment_count - 1u].gen;
   spool_next_segment_idx = spool_segments[spool_segment_count - 1u].idx + 1u;
   for (size_t i = 0; i < spool_segment_count; ++i) {
+    // One segment (<= HEAR_SPOOL_SEGMENT_MAX_BYTES read and parsed) is the bounded step the loop
+    // watchdog is fed between. The whole scan is not bounded by 5 s: nyquist's 40 segments
+    // (2.6 MB) did not fit in the ~4.5 s its POST left (see spool_drop_acked), and it grows with
+    // the backlog up to HEAR_SPOOL_MAX_SEGMENTS.
+    boot_wdt_service();
     struct HearSpoolSegmentInfo &seg = spool_segments[i];
     File f = SD.open(seg.path, FILE_READ);
     if (!f) return false;
@@ -3036,7 +3044,7 @@ static void spool_load_watermark() {
 }
 
 static bool spool_apply_watermark(const hear_spool_batch_plan_t *batch, const uint8_t *receipt_body,
-                                  size_t receipt_len) {
+                                  size_t receipt_len, uint32_t *acked_records_out) {
   uint8_t slot_a[HEAR_SPOOL_WATERMARK_BYTES] = {0};
   uint8_t slot_b[HEAR_SPOOL_WATERMARK_BYTES] = {0};
   uint8_t planned[HEAR_SPOOL_WATERMARK_BYTES] = {0};
@@ -3054,16 +3062,41 @@ static bool spool_apply_watermark(const hear_spool_batch_plan_t *batch, const ui
   if (!spool_write_small_file(path, planned, sizeof planned)) return false;
   spool_acked_seq = receipt_plan.acked_seq;
   spool_oldest_seq = receipt_plan.oldest_seq;
+  // The batch is the oldest unacknowledged records in sequence order, so the receipt's
+  // ack_through_index covers exactly its first ack_through_index + 1 items.
+  if (acked_records_out) *acked_records_out = (uint32_t)receipt_plan.ack_through_index + 1u;
   return true;
 }
 
-static void spool_prune_acked_segments() {
+// After a durably applied receipt: take the acknowledged records off the backlog and drop the
+// segments they emptied, without reading any segment.
+// ⚠️THIS USED TO RESCAN THE WHOLE SPOOL, and that was the task_wdt reset. Every accepted batch
+// re-read and re-parsed every segment on the card -- 40 segments, 2.6 MB on nyquist -- inside the
+// same loop pass as the TLS POST, with nothing feeding the 5 s loop watchdog. nyquist, 2026-12-16,
+// the first hour box2 answered /v1/ingest/batches: exactly one batch per boot reached the receiver
+// (batch_sequence 1 every time), each boot's batch was the next record range (so the watermark
+// write had landed), and the node's next boot_epoch_us was 4.8-5.2 s after the receiver stored the
+// batch, every boot -- 38 s apart. Draining 5141 records that way would have re-read the card
+// ~640 times. The counts kept here are exactly what the rescan would have found: the receipt
+// acknowledged the first `acked_records` of the oldest unacknowledged records.
+static void spool_drop_acked(uint32_t acked_records) {
+  spool_backlog_records = acked_records < spool_backlog_records
+                              ? spool_backlog_records - acked_records : 0u;
+  size_t keep = 0;
   for (size_t i = 0; i < spool_segment_count; ++i) {
-    if (spool_segments[i].records && spool_segments[i].last_seq <= spool_acked_seq) {
-      SD.remove(spool_segments[i].path);
-    }
+    const struct HearSpoolSegmentInfo seg = spool_segments[i];
+    // A segment whose remove fails stays listed: its records are acknowledged, so it adds nothing
+    // to the backlog, and the next accepted batch tries the remove again.
+    if (seg.records && seg.last_seq <= spool_acked_seq && SD.remove(seg.path)) continue;
+    spool_segments[keep++] = seg;
   }
-  spool_scan_segments(false);
+  spool_segment_count = keep;
+  // An empty spool starts its file names over, as spool_scan_segments() does for an empty card:
+  // the index is 16 bits and the name has four digits, so a long-lived node would otherwise wrap.
+  if (!spool_segment_count) {
+    spool_gen = 1;
+    spool_next_segment_idx = 1;
+  }
 }
 
 static bool spool_append_event(const struct HearPushEvent *src) {
@@ -3123,6 +3156,7 @@ static bool spool_collect_batch(hear_spool_batch_plan_t *plan, size_t *body_len_
   if (!hear_push_ts_field(have_utc ? 1 : 0, have_utc ? utc_us : 0, sent_at, sizeof sent_at))
     return false;
   for (size_t i = 0; i < spool_segment_count; ++i) {
+    boot_wdt_service();   // one segment per step, as in spool_scan_segments()
     const struct HearSpoolSegmentInfo &seg = spool_segments[i];
     File f = SD.open(seg.path, FILE_READ);
     if (!f) return false;
@@ -3172,6 +3206,38 @@ static bool spool_collect_batch(hear_spool_batch_plan_t *plan, size_t *body_len_
   return true;
 }
 
+// The receipt body, read by its Content-Length (content_length < 0: none was sent, read to close).
+// readBytes() is not a body reader on this core (arduino-esp32 3.3.11): NetworkClient::readBytes()
+// stops at the first read() < 0, and NetworkClientSecure::read() returns -1 whenever no decrypted
+// byte is buffered yet, so a body that arrives in a later TLS record than the headers came back
+// short -- a receipt that cannot parse, retried, never acknowledged. Bounded: at most `cap` bytes,
+// and HEAR_PUSH_READ_TIMEOUT_MS without a byte ends it. The watchdog is fed per chunk received.
+// true only for the whole body: every Content-Length byte, or a close before the cap.
+static bool spool_read_receipt(Client &c, long content_length, uint8_t *out, size_t cap,
+                               size_t *len_out) {
+  size_t got = 0;
+  size_t want = content_length < 0 ? cap : (size_t)content_length;
+  *len_out = 0;
+  if (content_length >= 0 && (unsigned long)content_length > (unsigned long)cap) return false;
+  uint32_t last = millis();
+  bool closed = false;
+  while (got < want) {
+    int n = c.available() > 0 ? c.read(out + got, want - got) : 0;
+    if (n > 0) {
+      got += (size_t)n;
+      last = millis();
+      boot_wdt_service();
+      continue;
+    }
+    if (!c.connected() && c.available() <= 0) { closed = true; break; }
+    if ((uint32_t)(millis() - last) >= HEAR_PUSH_READ_TIMEOUT_MS) break;
+    delay(1);
+  }
+  *len_out = got;
+  if (content_length >= 0) return got == want;
+  return closed && got > 0 && got < cap;
+}
+
 static bool spool_post_batch(const char *body, size_t body_len, const char *idempotency_key,
                              int *code_out, size_t *receipt_len_out) {
   boot_wdt_service();
@@ -3215,12 +3281,16 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
     if (code_out) *code_out = -3;
     return false;
   }
+  // Fed between the bounded steps of the exchange (connect, write, each response line, body),
+  // each of which is held under HEAR_PUSH_CONNECT_TIMEOUT_MS or HEAR_PUSH_READ_TIMEOUT_MS.
+  boot_wdt_service();
   size_t wrote = client.write((const uint8_t *)req, (size_t)n);
   if (wrote != (size_t)n) {
     client.stop();
     if (code_out) *code_out = -5;
     return false;
   }
+  boot_wdt_service();
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
   String status_line = client.readStringUntil('\n');
   int code = -6;
@@ -3228,15 +3298,26 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
     code = status_line.substring(9, 12).toInt();
     if (code < 100 || code > 599) code = -7;
   }
-  while (client.connected()) {
+  long content_length = -1;
+  while (client.connected() || client.available() > 0) {
+    boot_wdt_service();
     String line = client.readStringUntil('\n');
     if (line == "\r" || line.length() == 0) break;
+    long cl = hear_spool_content_length(line.c_str(), line.length());
+    if (cl >= 0) content_length = cl;
   }
-  size_t receipt_len = client.readBytes((char *)spool_receipt_buf, HEAR_SPOOL_RECEIPT_MAX_BYTES);
+  boot_wdt_service();
+  size_t receipt_len = 0;
+  bool whole = spool_read_receipt(client, content_length, spool_receipt_buf,
+                                  HEAR_SPOOL_RECEIPT_MAX_BYTES, &receipt_len);
   spool_receipt_buf[receipt_len] = 0;
   client.stop();
   if (code_out) *code_out = code;
   if (receipt_len_out) *receipt_len_out = receipt_len;
+  if (code >= 200 && code < 300 && !whole) {
+    if (code_out) *code_out = -9;   // accepted, but the receipt did not arrive whole: not acked
+    return false;
+  }
   return code >= 200 && code < 300;
 }
 
@@ -3300,7 +3381,8 @@ static void spool_pump() {
     return;
   }
   spool_last_code = code;
-  if (!spool_apply_watermark(&plan, spool_receipt_buf, receipt_len)) {
+  uint32_t acked_records = 0;
+  if (!spool_apply_watermark(&plan, spool_receipt_buf, receipt_len, &acked_records)) {
     // Counted as a failure: with spool_failures at 0 a full batch skips the flush timer, and the
     // same batch was re-POSTed on every loop pass.
     spool_failures++;
@@ -3312,7 +3394,7 @@ static void spool_pump() {
   spool_last_ok_s = spool_last_attempt_s;
   spool_failures = 0;
   spool_sends_ok++;
-  spool_prune_acked_segments();
+  spool_drop_acked(acked_records);
   logf("spool send ok (%d) records=%lu bytes=%lu backlog_left=%lu\n", code,
        (unsigned long)plan.item_count, (unsigned long)body_len, (unsigned long)spool_backlog_records);
   if (spool_backlog_records) spool_schedule_send(1);
