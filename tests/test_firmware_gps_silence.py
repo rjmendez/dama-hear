@@ -132,3 +132,96 @@ def test_rmc_is_counted_after_the_checksum_and_before_the_fix_check():
     i_n = body.index("pmtk_rmc++")
     i_fix = body.index("if (status != 'A'")
     assert i_ck < i_n < i_fix
+
+
+# ------------------------------------- the sketch's GPS restart watchdog, compiled and executed
+
+_WD_PRE = r"""
+#include <stdint.h>
+#include "%(hdr)s"
+
+#define GPS_UBX 0
+#define GPS_PMTK 1
+#define CLOCK_DISC_PROBE_RESYNC 0
+static int GPS_PROTO;
+static uint32_t now_ms, boot_ms, gps_bringup_ms, nmea_valid, ubx_pvt, pmtk_rmc, pps_count;
+static volatile uint32_t seen, ubx_silent_s, ubx_silent_run, ubx_silent_max;
+static bool pps_resync;
+static uint32_t pps_resyncs, fs_clean_secs, pps_int_min, pps_int_max, gps_baud;
+static const char *gps_pin_src = "";
+static int gps_rx_pin, bringups;
+static uint32_t millis() { return now_ms; }
+static void logf(const char *, ...) {}
+static void clock_mark_settle(uint32_t, int) {}
+static void gps_bringup() { bringups++; gps_bringup_ms = now_ms; }
+"""
+
+_WD_API = r"""
+extern "C" {
+/* A link that delivered `good_s` one-per-second reports and then `quiet_s` PPS edges without one.
+   Returns how many times the watchdog re-ran bring-up. The watchdog's retry count is a static in
+   the sketch block, so it carries over between calls; the 60 s silence threshold dominates it
+   only up to the 60 s retry wait, which is why each scenario restarts the clock far ahead. */
+int w_link(int pmtk, uint32_t good_s, uint32_t quiet_s) {
+  static uint32_t epoch = 0;
+  epoch += 10000000u;
+  GPS_PROTO = pmtk ? GPS_PMTK : GPS_UBX;
+  now_ms = epoch; gps_bringup_ms = epoch; nmea_valid = 0; ubx_pvt = 0; pmtk_rmc = 0;
+  seen = 0; ubx_silent_s = 0; ubx_silent_run = 0; ubx_silent_max = 0; bringups = 0;
+  for (uint32_t t = 0; t < good_s + quiet_s; t++) {
+    now_ms += 1000;
+    if (t < good_s) { nmea_valid++; if (pmtk) pmtk_rmc++; else ubx_pvt++; }
+    gps_silence_step(&seen, &ubx_silent_s, &ubx_silent_run, &ubx_silent_max,
+                     gps_time_reports(pmtk != 0, ubx_pvt, pmtk_rmc), 1, false);
+    watchdog_pass();
+  }
+  return bringups;
+}
+}
+"""
+
+
+def _watchdog_block():
+    """The sketch's own watchdog: the brace block that declares gps_retries."""
+    src = INO.read_text(encoding="utf-8")
+    i = src.rindex("{", 0, src.index("static uint32_t gps_retries"))
+    depth = 0
+    for j in range(i, len(src)):
+        if src.startswith("//", j) or src[j] not in "{}":
+            continue
+        depth += 1 if src[j] == "{" else -1
+        if depth == 0:
+            return src[i:j + 1]
+    raise AssertionError("unbalanced braces in the GPS watchdog")
+
+
+@pytest.fixture(scope="module")
+def watchdog(tmp_path_factory):
+    cxx = shutil.which("c++")
+    if cxx is None:
+        pytest.skip("no c++ on PATH: the GPS watchdog could not be compiled")
+    d = tmp_path_factory.mktemp("gps_watchdog")
+    (d / "w.cpp").write_text(
+        _WD_PRE % {"hdr": HDR} + "static void watchdog_pass()\n" + _watchdog_block() + "\n" + _WD_API,
+        encoding="utf-8")
+    so = d / "w.so"
+    r = subprocess.run([cxx, "-O1", "-fPIC", "-shared", str(d / "w.cpp"), "-o", str(so)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    w = ctypes.CDLL(str(so))
+    w.w_link.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32]
+    return w
+
+
+def test_a_pmtk_link_that_goes_quiet_is_restarted_at_sixty_seconds_of_rmc_silence(watchdog):
+    assert watchdog.w_link(1, 100, 59) == 0
+    assert watchdog.w_link(1, 100, 60) == 1
+
+
+def test_a_pmtk_link_still_sending_rmc_is_never_restarted(watchdog):
+    assert watchdog.w_link(1, 600, 0) == 0
+
+
+def test_a_ubx_link_that_goes_quiet_is_still_restarted_at_sixty_seconds(watchdog):
+    assert watchdog.w_link(0, 100, 59) == 0
+    assert watchdog.w_link(0, 100, 60) == 1
