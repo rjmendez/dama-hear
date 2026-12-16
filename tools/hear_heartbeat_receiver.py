@@ -609,6 +609,10 @@ class SqliteDurableRecordStore(DurableRecordStore):
                 "CREATE INDEX IF NOT EXISTS batch_promotions_state_updated "
                 "ON batch_promotions(state, updated_at, event_id)"
             )
+            # Serves batch_devices_for_principals() (the /healthz shared-writer record) from the
+            # index alone, without reading the event rows.
+            con.execute("CREATE INDEX IF NOT EXISTS batch_events_principal_device "
+                        "ON batch_events(principal_id, device_id)")
         self._migrate_record_uids()
 
     def _migrate_record_uids(self) -> None:
@@ -1487,6 +1491,7 @@ class HeartbeatReceiverStore:
         }
 
 
+SHARED_RECORD_TTL_S = 60.0
 SHARED_CREDENTIAL_MODES = ("accept", "refuse")
 SHARED_CREDENTIAL_MODE = (os.environ.get("HEAR_SHARED_CREDENTIAL", "accept") or "accept").strip()
 
@@ -2050,8 +2055,11 @@ class BatchIngestAdapter:
                  audio_sweep_interval_s: float = AG.DEFAULT_INTERVAL_S,
                  audio_cap_bytes: Optional[int] = None,
                  batch_audio: str = "accept",
-                 retention_clock: Callable[[], float] = time.time):
+                 retention_clock: Callable[[], float] = time.time,
+                 health_clock: Callable[[], float] = time.monotonic):
         self.durable_store = durable_store
+        self._health_clock = health_clock
+        self._shared_record: Optional[tuple[float, list[str]]] = None
         self.credential_store = credential_store
         self.raw_root = os.path.abspath(raw_root)
         self.promoter = BatchClipPromoter(pool_root=pool_root, vad=vad, vad_engine=vad_engine,
@@ -2376,8 +2384,14 @@ class BatchIngestAdapter:
         health = self.credential_store.health()
         # Durable, unlike last_use: every device the ledger holds events from under a shared
         # credential, so a node that has been silent since the last restart still counts.
-        health["shared_devices_on_record"] = self.durable_store.batch_devices_for_principals(
-            self.credential_store.legacy_principals())
+        # /healthz is unauthenticated: the ledger is read at most once a minute, from an index.
+        now = self._health_clock()
+        cached = self._shared_record
+        if cached is None or now - cached[0] >= SHARED_RECORD_TTL_S or now < cached[0]:
+            cached = (now, self.durable_store.batch_devices_for_principals(
+                self.credential_store.legacy_principals()))
+            self._shared_record = cached
+        health["shared_devices_on_record"] = list(cached[1])
         return health
 
     def preauthenticate(self, authorization: Optional[str]) -> None:

@@ -2015,3 +2015,37 @@ def test_keep_refuses_a_shared_key_id_that_is_not_there(tmp_path):
                     str(_live_credentials(tmp_path)), "--shared-key-id", "nope", "nyquist")
     assert (got.returncode, got.stdout) == (2, "")
     assert "holds no credential with key_id nope" in got.stderr
+
+
+def test_healthz_reads_the_shared_writer_record_at_most_once_a_minute(tmp_path, spoolfw):
+    now = [1000.0]
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN}, health_clock=lambda: now[0])
+    real = adapter.durable_store.batch_devices_for_principals
+    reads = []
+
+    def recording(principals):
+        reads.append(list(principals))
+        return real(principals)
+
+    adapter.durable_store.batch_devices_for_principals = recording
+    assert adapter.credentials_health()["shared_devices_on_record"] == []
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        assert _post_batch_as(addr, raw, key, spoolfw, TOKEN)[0] == 200
+    now[0] = 1059.0
+    assert adapter.credentials_health()["shared_devices_on_record"] == []
+    now[0] = 1060.0
+    assert adapter.credentials_health()["shared_devices_on_record"] == ["nyquist"]
+    assert reads == [["fleet:hear-node"], ["fleet:hear-node"]]
+
+
+def test_the_shared_writer_query_is_served_from_an_index(tmp_path):
+    store = HR.SqliteDurableRecordStore(str(tmp_path / "rx.sqlite3"))
+    con = sqlite3.connect(store.path)
+    try:
+        plan = " ".join(r[-1] for r in con.execute(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT device_id FROM batch_events "
+            "WHERE principal_id IN (?) ORDER BY device_id", ("fleet:hear-node",)))
+    finally:
+        con.close()
+    assert "COVERING INDEX batch_events_principal_device" in plan
