@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "73b6db0bb143fe9dc85d26ddfe4414f5614481d4c9c20afa0a7eab558c63327f",
+  "baseline_hash": "2817225364194a0a0fabadc581bb61fb38eb394e479ad7339f180c1107258c64",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "4a949eaad9870ca365ebd4987c32c7ba58750da69a297f18d74b6e95146cc85c",
+    "section_hash": "e8fb692c1eb12e340138b33de1e7a0f3c11fbe6f5e6b80cdffbe16bc1c901f18",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "e99d9df154872a2482b91f2ffdafbc1c5b8b71da681763647dd1e6c215a3f928",
-        "size_bytes": 57996
+        "sha256": "2dc1dcd816f1e7d3860a2a2618c5eca29ae25c1b89789a577316494584208674",
+        "size_bytes": 58851
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,8 +323,8 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "7fafcfb149d619882b00044bf30ca7d8038ff4817b1494b3af93eab819799bfc",
-        "size_bytes": 384759
+        "sha256": "5e4e62319020c1c48638a387c182f8d0ba6b498896b7cd56f7b6dc714bd6d4ec",
+        "size_bytes": 391108
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
@@ -490,12 +490,12 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "691475bc60c7617dc60417a9edf9cea714a318d63d259a536521720fb8dab9e5",
+        "sha256": "02d1d699c8e492db32d160888a3410c763d385c0efe23613d938673506a49d9e",
         "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "5fce0e46c3b084f79a471081d9172bb909c8c4c4897c5ed99b1abe0b4b577b1e",
+        "sha256": "3eae5700010a46e8cc87542bd91dcb7696945953579b15ab6eb2df4d471bb592",
         "size_bytes": 6546
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "7fc56704cc6f3fd365133083073236ec7a198e0a35a3c8fbdd7a36c3bcfce043"
+    "section_hash": "7baa12eb0274639b6bc0037aa7a828bcda4b6666edbcb2726fe71fcda1282953"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
