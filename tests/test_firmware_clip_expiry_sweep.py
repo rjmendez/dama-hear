@@ -35,6 +35,15 @@ def _sweep_code():
     return src[i:j]
 
 
+def _card_code():
+    """The two other places that delete or rename the dets files under the sweep: csv_open()'s
+    header roll, and the free-space eviction (sd_cache_key() .. sd_cache_prune())."""
+    src = INO.read_text(encoding="utf-8")
+    roll = src[src.index("static File csv_open("):src.index("static void scene_emit(")]
+    prune = src[src.index("static void sd_cache_key("):src.index("static int clip_ent_cmp(")]
+    return roll + prune
+
+
 def _dets_hdr():
     src = INO.read_text(encoding="utf-8")
     m = re.search(r'static const char DETS_HDR\[\] =\s*((?:"[^"]*"\s*)+);', src)
@@ -59,14 +68,58 @@ static void logf(const char *, ...) {}
 // ---- card: reads and seeks charged; a seek walks clusters like FatFs f_lseek --------------
 static std::map<std::string, std::string> sim_files;
 static uint64_t sim_clusters_walked, sim_bytes_read, sim_max_pass_cost, sim_pass_cost;
+// Every handle still open, by id (a copied File shares its id): what FatFs would hold a FIL for.
+static std::map<int, std::string> sim_live;
+static int sim_next_id = 1, sim_unlinked_open = 0, sim_renamed_open = 0;
+static bool sim_is_open(const std::string &p) {
+  for (auto &kv : sim_live) if (kv.second == p) return true;
+  return false;
+}
 #define FILE_READ "r"
+#define FILE_APPEND "a"
+struct String {
+  std::string v;
+  String() {}
+  String(const char *c) : v(c) {}
+  void trim() { while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back(); }
+  size_t length() const { return v.size(); }
+  bool operator!=(const String &o) const { return v != o.v; }
+};
 class File {
  public:
-  std::string path; bool ok = false; size_t pos = 0;
+  std::string path; bool ok = false, dir = false; size_t pos = 0; int id = 0;
+  std::vector<std::string> kids; size_t kid = 0;
   File() {}
-  File(const std::string &p) : path(p), ok(true) {}
+  File(const std::string &p, bool d = false) : path(p), ok(true), dir(d), id(sim_next_id++) {
+    sim_live[id] = p;
+    if (d) {
+      std::string pre = p == "/" ? "/" : p + "/";
+      bool clips = false;
+      for (auto &kv : sim_files) {
+        if (kv.first.compare(0, pre.size(), pre) != 0) continue;
+        std::string rest = kv.first.substr(pre.size());
+        if (rest.find('/') == std::string::npos) kids.push_back(kv.first);
+        else if (p == "/" && rest.compare(0, 6, "clips/") == 0) clips = true;
+      }
+      if (clips) kids.push_back("/clips");
+    }
+  }
   operator bool() const { return ok; }
   size_t size() { return sim_files[path].size(); }
+  bool isDirectory() { return dir; }
+  const char *name() { return path.c_str() + path.rfind('/') + 1; }
+  File openNextFile() {
+    if (kid >= kids.size()) return File();
+    std::string k = kids[kid++];
+    return File(k, k == "/clips");
+  }
+  void flush() {}
+  void println(const char *t) { sim_files[path] += std::string(t) + "\n"; }
+  String readStringUntil(char c) {
+    std::string &v = sim_files[path]; size_t e = v.find(c, pos);
+    String r; r.v = v.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+    pos = e == std::string::npos ? v.size() : e + 1; return r;
+  }
   bool seek(size_t to) {
     size_t from = to >= pos ? pos : 0;          // backward: from the first cluster again
     uint64_t walk = to / %(cl)d - from / %(cl)d;
@@ -79,11 +132,29 @@ class File {
     memcpy(b, v.data() + pos, k); pos += k; sim_bytes_read += k; sim_pass_cost += k;
     return (int)k;
   }
-  void close() { ok = false; }
+  void close() { if (ok) sim_live.erase(id); ok = false; }
 };
-struct { File open(const char *p, const char *) {
-  if (!sim_files.count(p)) return File();
-  return File(p); } } SD;
+static uint64_t sim_total = 0;
+struct {
+  File open(const char *p, const char *m = FILE_READ) {
+    std::string s(p);
+    if (s == "/" || s == "/clips") return File(s, true);
+    if (!sim_files.count(s)) { if (m[0] != 'a') return File(); sim_files[s] = ""; }
+    return File(s);
+  }
+  bool exists(const char *p) { return sim_files.count(p) > 0; }
+  bool remove(const char *p) {
+    if (sim_is_open(p)) sim_unlinked_open++;
+    return sim_files.erase(p) > 0;
+  }
+  bool rename(const char *a, const char *b) {
+    if (sim_is_open(a) || sim_is_open(b)) sim_renamed_open++;
+    if (!sim_files.count(a)) return false;
+    sim_files[b] = sim_files[a]; sim_files.erase(a); return true;
+  }
+  uint64_t totalBytes() { return sim_total; }
+  uint64_t usedBytes() { uint64_t u = 0; for (auto &kv : sim_files) u += kv.second.size(); return u; }
+} SD;
 
 // ---- the rest of the sketch the sweep touches ------------------------------------------------
 enum { CLOCK_STATE_FAULT = 0, CLOCK_STATE_DEGRADED, CLOCK_STATE_HOLDOVER, CLOCK_STATE_LOCKED };
@@ -103,6 +174,16 @@ static ClipEnt clip_q[CLIP_Q_MAX]; static int clip_q_n = 0;
 static uint32_t clip_q_gen = 0, clip_used_b = 0, clip_expired = 0, clip_expired_unknown = 0;
 static char clip_rand[CLIP_RAND_HEX + 1] = "bbbbbb";
 static std::vector<std::string> sim_removed;
+static File detf, scenef;
+static char scene_path_current[36] = "";
+static void logln(const char *) {}
+#include "sd_retention_policy.h"
+#define CLIP_DIR "/clips"
+static uint32_t sd_cache_target_mb_last, sd_cache_evicted_files, sd_cache_last_evicted_files,
+                sd_cache_last_free_mb, clip_evicted;
+static uint64_t sd_cache_evicted_bytes;
+static char sd_cache_last_evicted[80];
+static void clip_rescan() {}
 static bool clip_remove(const char *nm) {
   std::string p = std::string("/clips/") + nm;
   if (!sim_files.count(p)) return false;
@@ -110,9 +191,12 @@ static bool clip_remove(const char *nm) {
 }
 
 %(sweep)s
+%(card)s
 
 extern "C" {
 void sim_reset(void) {
+  detf.close(); scenef.close();
+  sim_unlinked_open = sim_renamed_open = 0; sim_total = 1ULL << 40;
   sim_files.clear(); sim_removed.clear(); clip_q_n = 0; clip_q_gen++;
   sim_clusters_walked = sim_bytes_read = sim_max_pass_cost = 0;
   clip_expired = clip_expired_unknown = 0; sim_ms = 1000000; sim_boot_epoch = 0;
@@ -150,6 +234,21 @@ unsigned long long sim_read(void) { return sim_bytes_read; }
 unsigned long long sim_max_cost(void) { return sim_max_pass_cost; }
 int sim_opens(void) { return (int)ce_opens; }
 int sim_holding(void) { return ce_fh_file; }
+int sim_open_n(void) { return (int)sim_live.size(); }
+int sim_unlinked_while_open(void) { return sim_unlinked_open; }
+int sim_renamed_while_open(void) { return sim_renamed_open; }
+int sim_exists(const char *p) { return (int)sim_files.count(p); }
+void sim_set_free(unsigned long long free_b) { sim_total = SD.usedBytes() + free_b; }
+int sim_prune(void) { return sd_cache_prune(0, NULL); }
+const char *sim_last_evicted(void) { return sd_cache_last_evicted; }
+void sim_open_writers(void) {
+  detf = SD.open("/dets.csv", FILE_APPEND); scenef = SD.open("/scene-20261216.csv", FILE_APPEND);
+}
+void sim_close_all(void) { sd_close_all(); }
+// csv_open() as setup() calls it for dets.csv, with the header it is given.
+void sim_csv_open(const char *hdr) {
+  File f = csv_open("/dets.csv", "/dets-prev.csv", hdr); f.close();
+}
 }
 """
 
@@ -160,7 +259,8 @@ def sw(tmp_path_factory):
     if cxx is None:
         pytest.skip("no C++ compiler on PATH: the expiry sweep could not be compiled")
     d = tmp_path_factory.mktemp("clip_sweep")
-    (d / "h.cpp").write_text(HARNESS % {"cl": CLUSTER, "now": NOW, "sweep": _sweep_code()},
+    (d / "h.cpp").write_text(HARNESS % {"cl": CLUSTER, "now": NOW, "sweep": _sweep_code(),
+                                        "card": _card_code()},
                              encoding="utf-8")
     so = d / "h.so"
     r = subprocess.run([cxx, "-std=c++17", "-O1", "-fPIC", "-shared", "-w", "-I", str(FW),
@@ -172,6 +272,10 @@ def sw(tmp_path_factory):
     lib.sim_clip.argtypes = [ctypes.c_char_p]
     lib.sim_set_boot_epoch.argtypes = [ctypes.c_longlong]
     lib.sim_removed_at.restype = ctypes.c_char_p
+    lib.sim_last_evicted.restype = ctypes.c_char_p
+    lib.sim_exists.argtypes = [ctypes.c_char_p]
+    lib.sim_set_free.argtypes = [ctypes.c_ulonglong]
+    lib.sim_csv_open.argtypes = [ctypes.c_char_p]
     for name in ("sim_walked", "sim_read", "sim_max_cost"):
         getattr(lib, name).restype = ctypes.c_ulonglong
     return lib
@@ -304,3 +408,65 @@ def test_the_next_sweep_reads_only_what_was_appended(sw):
     assert (sw.sim_expired(), sw.sim_expired_unknown()) == (127, 0)
     # It finished dets-prev.csv's tail and read dets.csv: not the 13 MB again.
     assert sw.sim_read() - before < size // 10
+
+
+# ---- the other code that removes, renames or unmounts under the sweep's held handle ----------
+def _holding_prev(sw):
+    """nyquist's card, the sweep 50 passes into dets-prev.csv and holding it open."""
+    _nyquist(sw)
+    for _ in range(50):
+        sw.sim_pass()
+    assert sw.sim_holding() == 0
+    return sw.sim_opens()
+
+
+def test_eviction_never_deletes_the_file_the_sweep_holds(sw):
+    # Free space 1 MiB under a 3.4 MiB target: the oldest evictable file, dets-prev.csv, goes.
+    _holding_prev(sw)
+    sw.sim_set_free(1 << 20)
+    assert sw.sim_prune() == 1
+    assert sw.sim_last_evicted() == b"/dets-prev.csv"
+    assert (sw.sim_exists(b"/dets-prev.csv"), sw.sim_unlinked_while_open(), sw.sim_holding()) == (
+        0, 0, -1)
+
+
+def test_the_sweep_finishes_after_its_file_was_evicted(sw):
+    _holding_prev(sw)
+    sw.sim_set_free(1 << 20)
+    sw.sim_prune()
+    sw.sim_sweep(20000)
+    # Their rows went with dets-prev.csv: undatable, so expired as unknown; today's two stay.
+    assert (sw.sim_expired(), sw.sim_expired_unknown(), sw.sim_left()) == (126, 126, 2)
+    assert sw.sim_holding() == -1
+
+
+def test_twin_a_prune_with_room_to_spare_leaves_the_sweep_reading(sw):
+    opens = _holding_prev(sw)
+    sw.sim_set_free(1 << 30)
+    assert sw.sim_prune() == 0
+    assert (sw.sim_holding(), sw.sim_exists(b"/dets-prev.csv")) == (0, 1)
+    sw.sim_sweep(20000)
+    assert (sw.sim_opens(), sw.sim_expired(), sw.sim_expired_unknown()) == (opens, 126, 0)
+
+
+def test_a_header_roll_never_replaces_a_file_the_sweep_holds(sw):
+    _holding_prev(sw)
+    sw.sim_csv_open(b"new,header")
+    assert (sw.sim_unlinked_while_open(), sw.sim_renamed_while_open(), sw.sim_holding()) == (
+        0, 0, -1)
+    assert sw.sim_exists(b"/dets.csv") == 1
+
+
+def test_twin_csv_open_with_the_same_header_rolls_nothing(sw):
+    _holding_prev(sw)
+    sw.sim_csv_open(HDR.encode())
+    assert (sw.sim_unlinked_while_open(), sw.sim_renamed_while_open()) == (0, 0)
+    assert sw.sim_exists(b"/dets-prev.csv") == 1
+
+
+def test_format_shuts_every_handle_including_the_sweeps(sw):
+    _holding_prev(sw)
+    sw.sim_open_writers()
+    assert sw.sim_open_n() == 3
+    sw.sim_close_all()
+    assert (sw.sim_open_n(), sw.sim_holding()) == (0, -1)

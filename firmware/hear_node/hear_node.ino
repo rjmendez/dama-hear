@@ -3773,6 +3773,9 @@ static int sd_cache_prune(uint32_t incoming_bytes, const char *active_path) {
   root.close();
   qsort(ents, (size_t)n, sizeof(sd_cache_ent_t), sd_cache_ent_cmp);
   int gone = 0; bool clips_changed = false;
+  // dets-prev.csv / dets.csv are eviction candidates, and the expiry sweep may be holding one
+  // open: never delete a file under an open handle. The sweep reopens at its offset next pass.
+  if (n) ce_release();
   sd_cache_last_evicted[0] = 0;
   sd_cache_last_evicted_files = 0;
   for (int i = 0; i < n && !sd_cache_above_target(incoming_bytes); i++) {
@@ -3914,6 +3917,15 @@ static void ce_release() {
   if (ce_fh_file >= 0) ce_fh.close();
   ce_fh_file = -1;
   ce_carry = 0;
+}
+
+// Every handle on the card, shut before the volume goes away (/format: f_mount(NULL), f_mkfs,
+// SD.end()): the two writers, and the expiry sweep's held read handle -- left open, its FIL would
+// outlive the volume it points into. The sweep reopens on its next pass.
+static void sd_close_all() {
+  if (detf) { detf.flush(); detf.close(); }
+  if (scenef) { scenef.flush(); scenef.close(); }
+  ce_release();
 }
 
 // Is any clip on the card still waiting for a date from the dets files?
@@ -5849,8 +5861,7 @@ void setup() {
     uint64_t before = SD.totalBytes();
     // Every handle must be shut first, or FatFs flushes a dirty FAT onto a volume that is about
     // to stop existing.
-    if (detf) { detf.flush(); detf.close(); }
-    if (scenef) { scenef.flush(); scenef.close(); }
+    sd_close_all();
     logln("sd    FORMAT requested -- closing files and unmounting");
     // f_mkfs blocks loop() for seconds, so PPS edges pass uncounted and the interval spanning the
     // format lands in pps_int_max. Same discard the pin probes needed: mach came back from its
