@@ -43,6 +43,40 @@ jobs:
       - run: python -m pip install -r requirements/ci-${{ matrix.pins }}.txt
       - run: python -m pytest -q -rs --color=yes
 
+  test-honesty:
+    name: test honesty
+    runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # Standard library only. A pull request is also held to its base branch's allowlist, so the
+      # list can lose entries and never gain one.
+      - name: no new dishonest tests
+        run: |
+          args=(--fail-stale)
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA:scripts/test_honesty_allowlist.toml" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/test_honesty_allowlist.toml" > "$RUNNER_TEMP/base_allowlist.toml"
+            args+=(--shrink-from "$RUNNER_TEMP/base_allowlist.toml")
+          fi
+          python scripts/check_test_honesty.py "${args[@]}"
+      # The body arrives through the environment, never by expansion into the script: it is
+      # whatever the pull request's author typed.
+      - name: no test weakened beside a source change
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr_body.md"
+          python scripts/check_test_weakening.py --strict \
+            --range "$BASE_SHA..$HEAD_SHA" --body "$RUNNER_TEMP/pr_body.md"
+
   adapter-conformance:
     name: adapter conformance and recoupling boundary
     runs-on: ubuntu-latest

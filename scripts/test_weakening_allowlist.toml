@@ -1,0 +1,7 @@
+# Declared test weakenings (rule 9 of docs/test-writing-rules.md), read by scripts/check_test_weakening.py.
+#
+# [[waive]]
+# commit = "<full 40-hex sha>"
+# pr = 123
+# reason = "why the weaker assertion is right"
+# path = "tests/test_x.py"   # optional: limit to one test file
