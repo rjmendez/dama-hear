@@ -348,7 +348,8 @@ def test_the_push_buffers_are_derived_from_what_they_hold_not_from_magic_numbers
 
 
 def test_status_exposes_push_authentication_state_without_secret_values():
-    assert '\\"auth\\":{\\"push\\":{\\"configured\\":%s,\\"src\\":\\"%s\\",\\"last_code\\":%d,' in CODE
+    assert ('\\"auth\\":{\\"push\\":{\\"configured\\":%s,\\"src\\":\\"%s\\",'
+            '\\"sha256_8\\":\\"%s\\",\\"last_code\\":%d,') in CODE
     assert "runtime_secret_src(prov.push_token, HEAR_PUSH_TOKEN)" in CODE
     assert "push_last_ok_s" in CODE
 
