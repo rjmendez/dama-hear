@@ -86,10 +86,20 @@ SERVICES = {
 #: `service:<name>`, so the two namespaces cannot collide as more workloads migrate.
 SERVICE_PREFIX = "service:"
 
+# name -> (base image name, base image tag, input requirements file)
+#
+# The installer itself. `hear-runtime` replaces the base image's pip with this one, because the
+# libraries pip vendors are scanned like any other and a base can lag the pip release that fixes
+# them. Not a variant: no Dockerfile of its own and no third-party package a worker imports.
+TOOLCHAIN = {
+    "pip": ("python", "3.13-slim", "requirements/image-pip.txt"),
+}
+
 
 def targets():
-    """target name -> (image name, tag, input requirements file), bases and services together."""
+    """target name -> (image name, tag, input requirements file): bases, services, toolchain."""
     out = dict(VARIANTS)
+    out.update(TOOLCHAIN)
     for name, spec in SERVICES.items():
         out[SERVICE_PREFIX + name] = spec
     return out
