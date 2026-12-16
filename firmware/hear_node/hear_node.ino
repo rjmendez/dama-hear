@@ -2749,6 +2749,13 @@ static uint32_t clip_push_retries = 0;      // visible in /status: transient att
                                      HEAR_PROV_TOKEN_MAX + HEAR_CLIP_IDEMPOTENCY_KEY_MAX)
 #define HEAR_PUSH_CONNECT_TIMEOUT_MS 3000u
 #define HEAR_PUSH_READ_TIMEOUT_MS   2000u
+// How long a push waits for the FIRST byte of the server's answer. Was HEAR_PUSH_READ_TIMEOUT_MS
+// (2 s) through readStringUntil(), and 8% of batches came back as duplicates: the receiver stored
+// the batch, answered after 2 s, the node had already given up, and the next pass re-sent it.
+// Waited out in push_wait_response(), which feeds the 5 s loop watchdog every pass, so this is
+// bounded by itself and not by the watchdog. Once a byte is there the per-line and per-byte
+// reads keep HEAR_PUSH_READ_TIMEOUT_MS. Used by every push: batches, heartbeats/events, clips.
+#define HEAR_PUSH_RESPONSE_WAIT_MS  8000u
 // init/chunk get up to this many tries (first attempt + retries) before the clip is abandoned,
 // gated HEAR_CLIP_PUSH_RETRY_MS apart so a blip is retried, not hammered, inside the same
 // one-round-trip-per-loop()-pass budget clip_push_step already keeps.
@@ -2858,6 +2865,20 @@ static void push_note_failure(const char *what, int code) {
 
 static bool push_now_utc(int64_t *utc_us) {
   return local_to_utc((uint64_t)esp_timer_get_time(), utc_us);
+}
+
+// Waits until the server's answer has started (a byte is buffered), the peer has closed, or
+// wait_ms has passed. Feeds the loop watchdog every pass: a slow receiver is not a hang, and the
+// wait is bounded here. true: a byte is there to read.
+static bool push_wait_response(Client &c, uint32_t wait_ms) {
+  uint32_t t0 = millis();
+  for (;;) {
+    boot_wdt_service();
+    if (c.available() > 0) return true;
+    if (!c.connected()) return false;
+    if ((uint32_t)(millis() - t0) >= wait_ms) return false;
+    delay(5);
+  }
 }
 
 #if HEAR_SPOOL
@@ -3297,11 +3318,18 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
   }
   boot_wdt_service();
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
-  String status_line = client.readStringUntil('\n');
+  String status_line;
+  if (push_wait_response(client, HEAR_PUSH_RESPONSE_WAIT_MS))
+    status_line = client.readStringUntil('\n');
   int code = -6;
   if (status_line.length() >= 12 && status_line.startsWith("HTTP/1.")) {
     code = status_line.substring(9, 12).toInt();
     if (code < 100 || code > 599) code = -7;
+  }
+  if (code < 0) {   // no answer (or not HTTP): nothing after it can be an acknowledgement
+    client.stop();
+    if (code_out) *code_out = code;
+    return false;
   }
   long content_length = -1;
   while (client.connected() || client.available() > 0) {
@@ -3561,8 +3589,9 @@ static bool push_post_json(const char *path, const char *body, size_t body_len, 
   // never told anyone. One bounded read of the "HTTP/1.1 NNN ..." line is enough to know which
   // one happened; the body (if any) is discarded because nothing here consumes it.
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
-  boot_wdt_service();
-  String status_line = client.readStringUntil('\n');
+  String status_line;
+  if (push_wait_response(client, HEAR_PUSH_RESPONSE_WAIT_MS))
+    status_line = client.readStringUntil('\n');
   client.stop();
   int code = -6;  // no status line arrived within the read timeout
   if (status_line.length() >= 12 && status_line.startsWith("HTTP/1.")) {
@@ -4076,8 +4105,9 @@ static bool clip_push_http(const char *method, const char *path, const char *con
     client.stop(); if (code_out) *code_out = -5; return false;
   }
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
-  boot_wdt_service();
-  String status_line = client.readStringUntil('\n');
+  String status_line;
+  if (push_wait_response(client, HEAR_PUSH_RESPONSE_WAIT_MS))
+    status_line = client.readStringUntil('\n');
   client.stop();
   int code = -6;
   if (status_line.length() >= 12 && status_line.startsWith("HTTP/1.")) {

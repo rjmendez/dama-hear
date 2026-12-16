@@ -76,10 +76,11 @@ FUNCS = [_fn(CODE, s) for s in (
     "static void spool_pump(")]
 # The real spool_post_batch, under another name: spool_pump() above is driven against a recording
 # stand-in, and this one against a scripted socket.
-REAL_POST = _fn(CODE, "static bool spool_post_batch(").replace(
+REAL_POST = _fn(CODE, "static bool push_wait_response(") + "\n\n" + _fn(CODE, "static bool spool_post_batch(").replace(
     "static bool spool_post_batch(", "static bool real_spool_post_batch(", 1)
 DEFINES = "".join("#define %s %s\n" % (n, _define(CODE, n)) for n in (
-    "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
+    "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RESPONSE_WAIT_MS",
+    "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
     "HEAR_PUSH_FAIL_LOG_MS"))
 SPOOL_TYPES = _block(CODE, "#define HEAR_SPOOL_FLUSH_MS")
 SPOOL_STATE = _block(CODE, "static bool spool_enabled = false;")
@@ -339,6 +340,9 @@ int sim_set_watermark(uint32_t acked) {
 int sim_append(int n) { HearPushEvent ev; int ok = 0; for (int i = 0; i < n; ++i) ok += spool_append_event(&ev) ? 1 : 0; return ok; }
 uint32_t sim_next_seq(void) { return spool_next_seq; }
 int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
+uint32_t sim_post_took_ms(void) { return millis(); }
+uint32_t sim_post_max_gap_ms(void) { return (uint32_t)(sim_max_gap_us / 1000ULL); }
+int sim_post_panicked(void) { return sim_panic; }
 int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
              int *code, size_t *receipt_len) {
   sim_rsp = rsp; sim_rsp_len = len; sim_rsp_pos = 0; sim_rsp_split = split_at;
@@ -401,7 +405,7 @@ def sim(tmp_path_factory):
     lib.sim_post.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                              ctypes.c_uint32, ctypes.POINTER(ctypes.c_int),
                              ctypes.POINTER(ctypes.c_size_t)]
-    for name in ("sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
+    for name in ("sim_post_took_ms", "sim_post_max_gap_ms", "sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
                  "sim_segments", "sim_watermark_acked", "sim_posted_first"):
         getattr(lib, name).restype = ctypes.c_uint32
     lib.sim_receipt.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_long, ctypes.c_uint32,
@@ -676,3 +680,37 @@ def test_an_accepted_post_whose_receipt_comes_in_a_later_record_is_acked(sim):
 def test_a_refused_post_is_not_acked_whatever_its_body(sim):
     rsp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
     assert _post(sim, rsp, len(rsp), 0, 60_000) == (0, 404, 9)
+
+
+# ------------------------------------------------- a slow receiver is waited for, inside the watchdog
+# 8% of nyquist's batches were duplicates: the receiver stored the batch and answered after the
+# node's 2 s read timeout, so the node re-sent it. The first byte is now waited for up to
+# HEAR_PUSH_RESPONSE_WAIT_MS with the watchdog fed every pass.
+
+RESPONSE_WAIT_MS = int(_define(CODE, "HEAR_PUSH_RESPONSE_WAIT_MS").rstrip("u"))
+
+
+def test_the_response_wait_is_eight_seconds():
+    assert RESPONSE_WAIT_MS == 8000
+
+
+def test_an_answer_after_three_and_a_half_seconds_is_acked_inside_the_watchdog(sim):
+    # Was: 2 s of readStringUntil, no status line, code -6, the batch re-sent.
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert (sim.sim_post_panicked(), sim.sim_post_took_ms() >= 3500) == (0, True)
+    assert sim.sim_post_max_gap_ms() < WDT_MS
+
+
+def test_an_answer_just_inside_the_wait_is_acked(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS - 10, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_panicked() == 0
+
+
+def test_twin_no_answer_within_the_wait_gives_up_without_a_watchdog_reset(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS + 1000, 60_000) == (0, -6, 0)
+    assert (sim.sim_post_panicked(), sim.sim_post_took_ms()) == (0, RESPONSE_WAIT_MS)
+
+
+def test_a_peer_that_closes_without_answering_is_not_waited_for(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, 60_000, 300) == (0, -6, 0)
+    assert sim.sim_post_took_ms() < 400
