@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-drain-code.yaml
-# apply-mode server: 502759 B serialised; 503030 B of annotations against a 262144 B cap.
+# apply-mode server: 502753 B serialised; 503018 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-drain
   annotations:
-    dama-hear/commit: '3e3d6cd-dirty'
+    dama-hear/commit: '0038c71'
     dama-hear/source-sha256: '25ecbea5bf831e21b7dfdffd3f5285f1b57daabea2c7da8328728d5988babafa'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '502759'
+    dama-hear/serialised-bytes: '502753'
 data:
   hear__init__.py: |
     
