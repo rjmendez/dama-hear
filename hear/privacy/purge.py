@@ -204,18 +204,23 @@ FRAME_MS, HOP_MS = 32.0, 10.0
 #: "how long were they speaking" rather than "how long was the loudest syllable".
 DEFAULT_MIN_SILENCE_MS = 300.0
 
-DEFAULT_THRESHOLD = 0.5
-DEFAULT_MIN_SPEECH_MS = 250.0
+#: ⚠️0.10, THE BMA360 RULE: `speech_p >= 0.10` IS A VOICE, everywhere (bma360dx-firmware
+#: `analysis/voice_labels.py` SPEECH_P_MAX). One frame at or above it opens a segment, and with
+#: DEFAULT_MIN_SPEECH_MS = 0 no opened segment is discarded as a blip, so with the defaults a clip
+#: is SPEECH_DETECTED exactly when its peak frame probability is >= 0.10. Was 0.50 / 250 ms
+#: (contract §4.1's upstream proposal, policy v1).
+DEFAULT_THRESHOLD = 0.10
+DEFAULT_MIN_SPEECH_MS = 0.0
 
 #: ⚠️HYSTERESIS: OPEN AT `threshold`, CLOSE ONLY BELOW `neg_threshold` (contract §4.2). A single
 #: threshold chatters -- `0.52, 0.48, 0.53` becomes three segments and two silences -- and a
 #: chattering segmenter turns one utterance into fragments that each fail the length test. The
 #: gap between the two numbers IS the noise immunity; closing it reintroduces the chatter.
-DEFAULT_NEG_THRESHOLD = 0.35
+DEFAULT_NEG_THRESHOLD = 0.05
 #: Margin added to each end of an accepted segment (contract §4.1).
 DEFAULT_SPEECH_PAD_MS = 30.0
 #: Bumped when the MEANING of a verdict changes, so a past verdict stays reproducible.
-POLICY_VERSION = "v1"
+POLICY_VERSION = "v2"   # v2: threshold 0.10, no blip discard, `auto` never falls back
 
 #: A clip larger than this is refused rather than read into memory. 5.0 s of 48 kHz mono PCM16
 #: is 480 044 B; 64 MiB is ~11 minutes, far past anything the firmware writes.
@@ -610,11 +615,13 @@ def load_vad(engine: str = "auto", threshold: float = DEFAULT_THRESHOLD,
              min_speech_ms: float = DEFAULT_MIN_SPEECH_MS):
     """Return a detector with a `.detect(samples, rate) -> VadDecision` and a `.name`.
 
-    `auto` prefers Silero v5 (`hear/privacy/silero_vad.py`, which needs onnxruntime and the
-    pinned model) and falls back to `BandEnergyVAD` when it is not installed -- a node without
-    the runtime must still enforce the policy rather than quietly keep voice clips. `silero`
-    demands it and raises if it is missing; `band_energy` demands the fallback. Whichever runs,
-    its name is on every receipt.
+    `auto` and `silero` both mean Silero v5 (`hear/privacy/silero_vad.py`, onnxruntime plus the
+    pinned model) and both RAISE `PurgeError` when it is not there. ⚠️`auto` USED TO FALL BACK to
+    `BandEnergyVAD`, whose recall on real speech has never been measured (contract §12.3); an image
+    without the model then judged every clip with it under `engine_requested: auto`. A caller that
+    cannot load a detector must refuse the clip (contract §9 `vad_unavailable`), never keep it on a
+    weaker check. `band_energy` still demands the fallback by name, for a deployment that declares
+    it; its name is on every receipt it writes.
     """
     engine = (engine or "auto").strip().lower()
     if engine in ("band_energy", "fallback"):
@@ -630,9 +637,8 @@ def load_vad(engine: str = "auto", threshold: float = DEFAULT_THRESHOLD,
             # can happen and `BandEnergyVAD`'s name is what reaches the receipt.
             return silero_vad.load_vad(threshold=threshold, min_speech_ms=min_speech_ms)
         except ImportError as exc:
-            if engine == "silero":
-                raise PurgeError("the silero engine was demanded and is not installed: %s" % exc)
-            return BandEnergyVAD(threshold, min_speech_ms)
+            raise PurgeError("the %s engine needs Silero and it is not installed here (%s); "
+                             "refusing rather than falling back to band_energy" % (engine, exc))
     raise PurgeError("unknown vad engine %r; known: auto, silero, band_energy" % (engine,))
 
 
