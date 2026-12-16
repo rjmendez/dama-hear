@@ -155,8 +155,12 @@ class TestTheFirmwareAndTheBudgetAgreeOnWhatAStampCosts:
         matched, comments already stripped -- and the drift assignment has to use both the anchor
         age and the bound.
         """
+        # The arithmetic moved into clock_sigma.h (clock_sigma_terms), which
+        # tests/test_firmware_clock_fields.py compiles and runs: drift 20 000 ns at 1 s and
+        # 72 000 000 ns at 1 h, mutation-checked. What is left in the sketch is the wiring: the
+        # age handed to it is measured from the anchor and is a magnitude.
         src = _src()
-        i = src.index("static uint64_t stamp_sigma_ns(")
+        i = src.index("static bool stamp_sigma_terms(")
         j = src.index("{", i)
         depth, k = 0, j
         while k < len(src):
@@ -170,11 +174,10 @@ class TestTheFirmwareAndTheBudgetAgreeOnWhatAStampCosts:
         body = src[j:k + 1]
         assert "edge_local_us" in body, (
             "the age must be measured from the anchor the stamp was made against")
-        drift = [ln for ln in body.splitlines() if "STAMP_DRIFT_PPM_MAX" in ln]
+        drift = [ln for ln in body.splitlines() if "clock_sigma_terms(" in ln]
         assert len(drift) == 1, drift
         assert "age_us" in drift[0], (
             "the drift term must scale with the anchor's AGE; a constant is the defect again")
-        assert "STAMP_ANCHOR_SIGMA_US" in body
         # and the age must be a magnitude, so a back-dated capture before the anchor edge does
         # not come out as a negative -- i.e. a smaller -- uncertainty
         assert body.count("age_us") >= 2
