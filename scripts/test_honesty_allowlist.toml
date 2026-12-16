@@ -1,0 +1,387 @@
+# Test-honesty allowlist: violations that were here when the gate was added.
+# Checker: scripts/check_test_honesty.py. Rules: docs/test-writing-rules.md.
+# This list only shrinks: fix a listed test and delete its entry. CI compares it with the base
+# branch (--shrink-from) and fails on any addition; --fail-stale reports entries that no longer match.
+
+[live_smoke_opt_ins]
+# env var = where it is documented. None yet; a var listed here must also appear in docs/test-writing-rules.md.
+
+[helpers]
+names = []
+
+[warn_baseline]
+# Ceilings for warn-level rules; lower these as tests are fixed.
+weak-assert = 10
+always-skip = 0
+raising-stub = 29
+sleep = 10
+module-skip = 0
+skip-no-reason = 0
+source-grep = 96
+no-twin = 46
+
+
+[[allow]]
+file = "tests/test_adapter_conformance.py"
+entries = [
+  { test = "TestCase2TornCopyAndReaderLap::test_an_empty_body_is_an_error_and_not_a_quiet_period", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCase4MissingRateMetadata::test_a_profile_this_build_does_not_know_is_refused_and_not_defaulted", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCase5TransportLossRetryIdempotency::test_a_cursor_belongs_to_the_boot_that_minted_it", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCase5TransportLossRetryIdempotency::test_a_cursor_is_refused_rather_than_coerced_when_it_is_malformed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_adsb.py"
+entries = [
+  { test = "TestCorrelate::test_rejects_a_non_positive_bearing_window", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCorrelate::test_rejects_a_non_positive_time_window", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestDopplerCurve::test_rejects_a_backwards_time_range", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestDopplerCurve::test_rejects_a_non_positive_step", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_adversarial_fuzz.py"
+entries = [
+  { test = "test_http_payload_fuzz_salvages_only_complete_rows_and_rejects_dirty_status", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_bioacoustic.py"
+entries = [
+  { test = "TestFlatness::test_two_bins_is_the_minimum", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_board_psram_modes.py"
+entries = [
+  { test = "TestPerNodePsramMode::test_the_xiao_class_is_untouched", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_bridge.py"
+entries = [
+  { test = "<module>", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestConservation::test_a_rejection_reason_outside_the_vocabulary_raises", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestDetectionsJson::test_frame_len_disagreeing_with_the_hex_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestDetsCsv::test_a_headerless_file_is_refused_not_guessed_at", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestEmptyIsNotSuccess::test_write_shards_refuses_to_report_success_for_writing_nothing", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSceneCsv::test_mel_hex_is_a_bare_array_and_will_not_go_through_the_wire_decoder", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSceneCsv::test_the_scene_header_is_checked_like_the_detections_header", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_check_fleet_health.py"
+entries = [
+  { test = "TestOpnsenseLeaseParsing::test_a_response_with_no_rows_key_is_rejected", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_configmap_sync.py"
+entries = [
+  { test = "TestTheCommitStampCanActuallySayClean::test_a_generated_bundle_is_not_counted_as_a_dirty_tree", rule = "or-true", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheEmbeddedConfigMaps::test_the_import_closure_check_still_runs", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_import_closure_check_still_runs", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_serialiser_models_go_and_not_python", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_consistency.py"
+entries = [
+  { test = "TestMisassociationNull::test_it_refuses_when_there_are_too_few_events_to_mismatch", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSpatialNyquist::test_zero_spacing_has_no_nyquist", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_corpus.py"
+entries = [
+  { test = "TestFeatureMatrix::test_the_rate_is_required_and_never_inferred", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestUtcTrusted::test_it_is_read_only_on_the_record", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_crackblast.py"
+entries = [
+  { test = "test_a_bound_with_no_tolerance_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_a_negative_tolerance_is_refused_and_a_zero_one_reads_without_nan", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_exactly_one_of_speed_or_mach", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_subsonic_has_no_interval", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_floor_is_linear_in_the_onset_sigma_and_refuses_nonsense", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_dispersion_inverter.py"
+entries = [
+  { test = "test_validation_and_damping_formula", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_doppler_verifier.py"
+entries = [
+  { test = "test_harmonic_track_rejects_invalid_data", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_invalid_fit_input_is_rejected", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_ensemble.py"
+entries = [
+  { test = "TestFuseGroupMethodValidation::test_unknown_method_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_geodesy.py"
+entries = [
+  { test = "TestCentroid::test_empty_raises", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_geometry_opt.py"
+entries = [
+  { test = "test_mapping_coordinates_and_invalid_inputs_are_handled", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_annotate.py"
+entries = [
+  { test = "test_safe_join_rejects_parent_and_symlink_escape", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_drain_clips.py"
+entries = [
+  { test = "TestADashedNodeIdIsAName::test_malformed_names_are_still_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestPruneOrder::test_the_index_is_not_materialised_to_prune", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_drain_live_ring.py"
+entries = [
+  { test = "TestCursorPageSalvage::test_a_cut_page_advances_the_watermark_only_over_the_rows_that_parsed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCursorParsing::test_parse_live_ring_rejects_a_malformed_cursor_object", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_durable_cutover_rehearsal.py"
+entries = [
+  { test = "test_the_live_half_of_the_rehearsal_is_not_quietly_skipping", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_durable_pg_schema.py"
+entries = [
+  { test = "TestAgainstARealServer", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestLegacyIdentityCorpus::test_scoped_identity_separates_what_the_bare_uid_merged", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_durable_pg_store_parity.py"
+entries = [
+  { test = "TestCacheBoundaryRequirements::test_the_scoped_token_is_stable_and_refuses_ambiguity", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestEphemeralHarness::test_only_generated_scratch_names_are_managed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_live_suite_is_not_quietly_skipping_where_it_is_required", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_score.py"
+entries = [
+  { test = "TestTheFsGuardScoreSketchSkips::test_every_row_shape_is_json_serialisable", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheGeneratorAudit::test_the_intact_bundles_pass_the_audit", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_tag.py"
+entries = [
+  { test = "TestAgainstTheRealModel", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestEveryBundleKeyIsMounted::test_the_closure_check_passes_for_this_bundle", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestEveryRowNamesItsModelAndItsStatus::test_every_row_is_json_serialisable", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestNormalisationIsNotAnOptimisation::test_dense_windows_and_agc_are_robust_to_silent_and_impulsive_audio", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheJoinedContextNeverPresentsAModelScoreAsGroundTruth::test_a_tag_row_with_no_provenance_at_all_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_tag_lanes.py"
+entries = [
+  { test = "TestLanesLeaveTheOriginalStoreAlone::test_an_unknown_lane_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestLanesLeaveTheOriginalStoreAlone::test_each_lane_has_its_own_file", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hear_tdoa.py"
+entries = [
+  { test = "TestStartupRefusalsArePreIO::test_an_unknown_source_class_surfaces_the_solvers_own_message", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheDeployBundle::test_the_import_closure_check_passes_on_the_intact_bundle", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestThePublishedPointSourceVerdictIsTheRealOne::test_a_caller_that_omits_the_verdict_raises_rather_than_publishing_null", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_hugbot_latency.py"
+entries = [
+  { test = "TestSummariseRefusesRatherThanEmittingAMiddle::test_a_board_whose_column_wanders_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSummariseRefusesRatherThanEmittingAMiddle::test_a_spread_too_wide_to_have_a_referent_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSummariseRefusesRatherThanEmittingAMiddle::test_too_few_aligned_trials_carries_no_lag_key_at_all", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheSkewNeedsBothBoardsInOneRingRead::test_too_few_joint_alignments_is_refused_and_carries_no_skew", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_list_read_receipt_v1.py"
+entries = [
+  { test = "TestAggregatePrivacy::test_an_aggregate_bigger_than_the_cell_cap_is_a_list", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestAggregatePrivacy::test_an_aggregate_over_a_denied_path_is_refused_not_blinded", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestAggregatePrivacy::test_group_keys_are_closed_and_exclude_reviewer_identity", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestAuthority::test_the_comparator_refuses_modes_where_a_reader_already_moved", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestGeneratedArtifacts::test_every_emitted_fixture_receipt_fits_the_size_bound", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestPinning::test_an_unpinned_side_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestQueryIdentity::test_a_sort_without_a_unique_tie_break_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestQueryIdentity::test_an_unknown_surface_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_a_pending_comparison_cannot_produce_a_receipt", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_an_oversized_receipt_is_refused_not_truncated", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_node.py"
+entries = [
+  { test = "TestPipeline::test_runs_on_real_recorded_audio", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_node_alias.py"
+entries = [
+  { test = "TestTheTable::test_an_alias_may_not_chain_or_target_an_unnamed_board", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheTable::test_an_alias_without_evidence_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheTable::test_the_table_cannot_express_a_rename_between_two_names", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_objectstore_import.py"
+entries = [
+  { test = "test_a_published_object_is_never_overwritten_in_place", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_objectstore_keys.py"
+entries = [
+  { test = "test_a_blob_id_is_the_full_digest_and_never_a_truncation", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_no_key_may_be_minted_for_an_unallocated_class", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_operator_read_fixtures.py"
+entries = [
+  { test = "TestAggregatePrivacy::test_an_aggregate_over_a_denied_path_is_refused_not_blinded", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestAggregatePrivacy::test_an_aggregate_past_the_cell_cap_is_a_list", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestAggregatePrivacy::test_group_keys_are_closed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestCursorAndPinRefusal::test_pin_acceptance_matches_the_declared_case", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReadAuthority::test_a_mode_where_a_reader_already_moved_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceiptMinimisation::test_a_pending_comparison_produces_no_receipt", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceiptMinimisation::test_an_oversized_receipt_is_refused_rather_than_truncated", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceiptMinimisation::test_every_fixture_receipt_in_the_repository_fits_its_size_bound", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_placement.py"
+entries = [
+  { test = "TestNodeCounts::test_an_unknown_model_is_refused_not_guessed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_point.py"
+entries = [
+  { test = "TestSourceClassGate::test_is_point_source_splits_the_two_sets", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_pool_backup.py"
+entries = [
+  { test = "test_g0_11d_a_failed_run_leaves_no_generation_and_no_index_row", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_prov_line.py"
+entries = [
+  { test = "TestFallbackApPassword::test_a_short_ap_pass_is_refused_by_enroll_before_it_reaches_the_wire", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestFallbackApPassword::test_a_too_long_ap_pass_is_refused_by_enroll", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_enroll_refuses_what_the_node_would_refuse", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_sha256sums_is_checked_and_a_mismatch_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_limits_agree_on_both_sides", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_rangediff.py"
+entries = [
+  { test = "TestTheApiRefuses::test_a_source_on_a_node_has_no_gradient", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheApiRefuses::test_mixed_arity_positions_are_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheApiRefuses::test_two_nodes_at_one_point_have_no_baseline", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheCueIsNotAFix::test_a_delay_with_no_sigma_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheCueIsNotAFix::test_three_dimensional_nodes_demand_a_vertical_sigma", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_fisher_refuses_a_non_positive_sigma", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_reconcile_receipt_v1.py"
+entries = [
+  { test = "TestCorrelationIdentity::test_a_pair_with_no_identity_at_all_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_a_receipt_records_a_finding_never_a_wait", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_an_oversized_receipt_is_refused_rather_than_truncated", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_an_unknown_comparator_is_refused_at_construction", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestRedaction::test_a_state_hash_covers_the_projection_not_a_whole_row", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_recoupling_guard.py"
+entries = [
+  { test = "TestAMissingRootIsNotACleanRoot::test_a_renamed_or_mistyped_root_fails_instead_of_reporting_clean", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheAllowFileParser::test_a_missing_field_raises_rather_than_being_skipped", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheAllowFileParser::test_an_unknown_rule_raises", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTheAllowFileParser::test_an_unreasoned_entry_raises", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_release_manifest.py"
+entries = [
+  { test = "test_manifest_artifact_without_a_name_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_shadow_read_receipt_v1.py"
+entries = [
+  { test = "TestGeneratedArtifacts::test_every_emitted_fixture_receipt_fits_the_size_bound", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestQueryIdentity::test_unknown_evidence_class_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReadAuthority::test_moved_or_absent_readers_are_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReadAuthority::test_unknown_mode_is_refused_not_guessed", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_a_pending_comparison_cannot_produce_a_receipt", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestReceipt::test_an_oversized_receipt_is_refused_not_truncated", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestRedaction::test_an_unknown_comparator_is_refused", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestSampling::test_unknown_evidence_class_cannot_be_sampled_away", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_silero_vad.py"
+entries = [
+  { test = "<module>", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_a_corrupt_model_file_is_a_clear_failure_not_a_silent_fallback", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_the_weights_on_disk_are_the_weights_the_golden_was_measured_from", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_this_engine_reproduces_the_recorded_probabilities_frame_for_frame", rule = "env-skipif", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_site_origin.py"
+entries = [
+  { test = "TestTheProductionRefusal::test_a_survey_not_marked_fictional_needs_no_site", rule = "no-assertions", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_soundspeed.py"
+entries = [
+  { test = "test_apparent_speed_needs_three_receivers", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_budget_rejects_impossible_inputs", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_determinacy_rejects_impossible_inputs", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_it_refuses_impossible_targets", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_speed_from_baseline_refuses_a_zero_delay", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "test_temperature_from_separation_refuses_negative_sigmas", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]
+
+[[allow]]
+file = "tests/test_wire.py"
+entries = [
+  { test = "TestPeakIsRefusedNotClamped::test_every_refusal_this_module_makes_is_catchable_as_one_type", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+  { test = "TestTimestampRefusals::test_a_truncated_or_padded_frame_raises_rather_than_reshaping_garbage", rule = "broad-raises", reason = "debt present when the gate was added; fix the test", added = "2026-12-16", owner = "rjmendez", expires = "2027-03-15" },
+]

@@ -18,5 +18,5 @@
 # resolution, not a cosmetic edit.
 #
 # name                    tag             digest
-python                    3.13-slim       sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+python                    3.13-slim       sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 tensorflow/tensorflow     2.20.0-gpu      sha256:ef97f51a830268acdffe8829a348c6d283702df7f30b117d3ed2e72129c28946

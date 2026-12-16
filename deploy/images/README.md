@@ -77,10 +77,12 @@ Claimed:
 Not claimed:
 
 - **The OS layer is frozen by the base digest and a dated Debian snapshot.** `hear-runtime`
-  refreshes security packages only from the immutable `20260915T000000Z` snapshot, so two builds
+  refreshes security packages only from the immutable `20261216T000000Z` snapshot, so two builds
   from this checkout resolve the same Debian package bytes. Security updates require a deliberate
   snapshot and base-image refresh, which keeps the OS change reviewable and reproducible alongside
   the locked Python closure.
+- **pip is replaced in `hear-runtime`** from `requirements/lock/pip.txt`. The image scan reads the
+  libraries pip vendors, and the base image can lag the pip release that fixes them.
 - ⚠️**One platform.** The locks are `linux/amd64`, which is what the k3s nodes are. A second
   architecture is a second lock file, not a re-resolve of these.
 - ⚠️**`ml-gpu` is not Python 3.13.** It inherits TensorFlow's interpreter, so its lock is not
