@@ -2939,6 +2939,22 @@ static bool spool_rewrite_segment_prefix(const char *path, const uint8_t *buf, s
   return true;
 }
 
+// spool_backlog_records and spool_oldest_seq, recomputed from the segment list against the
+// watermark (spool_push.h hear_spool_unacked_in_segment). No card access: segment metadata only.
+static void spool_recount() {
+  uint32_t backlog = 0, oldest = 0;
+  for (size_t i = 0; i < spool_segment_count; ++i) {
+    const struct HearSpoolSegmentInfo &seg = spool_segments[i];
+    backlog += hear_spool_unacked_in_segment(seg.first_seq, seg.last_seq, seg.records,
+                                             spool_acked_seq);
+    uint32_t o = hear_spool_oldest_unacked_in_segment(seg.first_seq, seg.last_seq, seg.records,
+                                                      spool_acked_seq);
+    if (o && (!oldest || o < oldest)) oldest = o;
+  }
+  spool_backlog_records = backlog;
+  spool_oldest_seq = backlog ? oldest : spool_acked_seq + 1u;
+}
+
 static bool spool_scan_segments(bool repair_tail) {
   if (!sd_ok || !spool_scan_buf) return false;
   spool_segment_count = 0;
@@ -3017,10 +3033,6 @@ static bool spool_scan_segments(bool repair_tail) {
         seg.records++;
         seg.size = (uint32_t)len;
         if (rec.seq >= spool_next_seq) spool_next_seq = rec.seq + 1u;
-        if (rec.seq > spool_acked_seq) {
-          spool_backlog_records++;
-          if (!spool_oldest_seq || rec.seq < spool_oldest_seq) spool_oldest_seq = rec.seq;
-        }
         off += rec_bytes;
         continue;
       }
@@ -3029,7 +3041,7 @@ static bool spool_scan_segments(bool repair_tail) {
       off = next;
     }
   }
-  if (!spool_backlog_records) spool_oldest_seq = spool_acked_seq + 1u;
+  spool_recount();
   return true;
 }
 
@@ -3084,9 +3096,11 @@ static bool spool_apply_watermark(const hear_spool_batch_plan_t *batch, const ui
 // batch, every boot -- 38 s apart. Draining 5141 records that way would have re-read the card
 // ~640 times. The counts kept here are exactly what the rescan would have found: the receipt
 // acknowledged the first `acked_records` of the oldest unacknowledged records.
+// The backlog is then RECOMPUTED from the segments against the new watermark, not decremented by
+// `acked_records`: subtracting from a counter that had drifted low clamped it to 0 with records
+// still on the card, and spool_pump() stops at a zero backlog, so those records were stranded.
 static void spool_drop_acked(uint32_t acked_records) {
-  spool_backlog_records = acked_records < spool_backlog_records
-                              ? spool_backlog_records - acked_records : 0u;
+  (void)acked_records;
   size_t keep = 0;
   for (size_t i = 0; i < spool_segment_count; ++i) {
     const struct HearSpoolSegmentInfo seg = spool_segments[i];
@@ -3096,6 +3110,7 @@ static void spool_drop_acked(uint32_t acked_records) {
     spool_segments[keep++] = seg;
   }
   spool_segment_count = keep;
+  spool_recount();
   // An empty spool starts its file names over, as spool_scan_segments() does for an empty card:
   // the index is 16 bits and the name has four digits, so a long-lived node would otherwise wrap.
   if (!spool_segment_count) {
@@ -3142,6 +3157,8 @@ static bool spool_append_event(const struct HearPushEvent *src) {
   seg.last_seq = spool_next_seq;
   seg.records++;
   seg.size += (uint32_t)need;
+  // A new record is one more above the watermark; the count is recomputed from the segments at
+  // every scan and after every ack (spool_recount), so a drift here cannot outlive the next ack.
   if (!spool_backlog_records) spool_oldest_seq = spool_next_seq;
   spool_backlog_records++;
   spool_next_seq++;
@@ -3157,7 +3174,12 @@ static bool spool_collect_batch(hear_spool_batch_plan_t *plan, size_t *body_len_
   char sent_at[40];
   int64_t utc_us = 0;
   bool have_utc = push_now_utc(&utc_us);
-  if (!plan || !body_len_out || !spool_segment_count || !spool_scan_buf) return false;
+  if (!plan || !body_len_out || !spool_scan_buf) return false;
+  if (!spool_segment_count) {   // no segment, nothing to send, whatever the count said
+    spool_backlog_records = 0;
+    spool_oldest_seq = spool_acked_seq + 1u;
+    return false;
+  }
   if (!hear_push_ts_field(have_utc ? 1 : 0, have_utc ? utc_us : 0, sent_at, sizeof sent_at))
     return false;
   for (size_t i = 0; i < spool_segment_count; ++i) {
@@ -3200,7 +3222,13 @@ static bool spool_collect_batch(hear_spool_batch_plan_t *plan, size_t *body_len_
     }
     if (gathered >= HEAR_SPOOL_BATCH_MAX_ITEMS) break;
   }
-  if (!gathered) return false;
+  if (!gathered) {
+    // Every segment was read and none holds a record above the watermark: whatever the count
+    // said, there is nothing to send. Set it so, rather than retry collect on every pass.
+    spool_backlog_records = 0;
+    spool_oldest_seq = spool_acked_seq + 1u;
+    return false;
+  }
   int n = hear_spool_build_batch_from_records(spool_batch_records, agg_len, node_id, boot_id,
                                               have_utc ? clock_boot_epoch_us() : 0, sent_at,
                                               spool_batch_sequence++, spool_backlog_records,
@@ -4604,6 +4632,7 @@ static String status_json() {
     // got past sd/alloc/scan" from "enabled but backlogged", and last_code/failures/last_ok_s
     // distinguish a healthy quiet queue from a queue that has been failing every attempt.
     "\"spool\":{\"init_ok\":%s,\"fail_reason\":\"%s\",\"enabled\":%s,\"backlog\":%lu,"
+    "\"acked_seq\":%lu,\"next_seq\":%lu,\"oldest_seq\":%lu,\"segments\":%u,"
     "\"failures\":%lu,\"last_code\":%d,\"last_attempt_s\":%lu,\"last_ok_s\":%lu,\"sends_ok\":%lu},"
     "\"env\":{\"temp_c\":%s,\"press_hpa\":%s,\"c_mps\":%s,\"rh_pct\":%s,\"reads\":%lu,\"fail\":%lu},"
     "\"sd\":%s,\"sd_free_mb\":%lu,\"sd_total_mb\":%lu,"
@@ -4707,6 +4736,8 @@ static String status_json() {
     clip_push_alloc_failed ? "true" : "false",
     spool_init_ok ? "true" : "false", spool_init_fail_reason,
     spool_enabled ? "true" : "false", (unsigned long)spool_backlog_records,
+    (unsigned long)spool_acked_seq, (unsigned long)spool_next_seq,
+    (unsigned long)spool_oldest_seq, (unsigned)spool_segment_count,
     (unsigned long)spool_failures, spool_last_code,
     (unsigned long)spool_last_attempt_s, (unsigned long)spool_last_ok_s,
     (unsigned long)spool_sends_ok,

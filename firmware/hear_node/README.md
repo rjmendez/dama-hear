@@ -164,6 +164,13 @@ it. Everything below is fetchable over the same link with `/sd?file=/dets.csv&ta
 | `spool/seg-*.spl`, `spool/ack-*.state` | on `clip_written` / `detection_batch_ready`, drained every ≤30 s or 8 records | the device-side HTTPS uplink spool: framed event records, plus the dual-slot acknowledgement watermark for `POST /v1/ingest/batches` |
 | `gate.cfg` | when `POST /gate?...&persist=1` is used | one line: the gate floor to restore at boot |
 
+`/status spool.backlog` is the number of spooled records above the acknowledged watermark,
+**recomputed from the segment list** at every scan and after every accepted batch
+(`spool_recount`), never carried down by subtraction: the running count once undercounted
+(nyquist 2026-12-16: a batch declared `backlog=3` while carrying 8) and, clamped to 0, stopped the
+pump with records still on the card. `acked_seq`, `next_seq`, `oldest_seq` and `segments` sit
+beside it, so `next_seq - 1 - acked_seq` is checkable against `backlog` from outside the node.
+
 ⚠️**Three headers changed in this build**, so the first boot after flashing rolls `dets.csv`,
 `health.csv` and `scene.csv` aside to their `-prev.csv` names. `csv_open` does `SD.remove(prev)`
 *first*, so an existing `-prev.csv` is destroyed rather than chained. **Pull the card's files before

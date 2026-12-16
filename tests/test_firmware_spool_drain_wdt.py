@@ -69,7 +69,8 @@ FUNCS = [_fn(CODE, s) for s in (
     "static uint32_t spool_backoff_ms(", "static void spool_schedule_send(",
     "static bool spool_read_small_file(", "static bool spool_write_small_file(",
     "static bool spool_parse_segment_name(", "static void spool_sort_segments(",
-    "static bool spool_rewrite_segment_prefix(", "static bool spool_scan_segments(",
+    "static bool spool_rewrite_segment_prefix(", "static void spool_recount(",
+    "static bool spool_scan_segments(",
     "static void spool_load_watermark(", "static bool spool_apply_watermark(",
     "static void spool_drop_acked(", "static bool spool_collect_batch(",
     "static bool spool_read_receipt(", "static bool spool_append_event(",
@@ -338,6 +339,9 @@ int sim_set_watermark(uint32_t acked) {
 }
 int sim_append(int n) { HearPushEvent ev; int ok = 0; for (int i = 0; i < n; ++i) ok += spool_append_event(&ev) ? 1 : 0; return ok; }
 uint32_t sim_next_seq(void) { return spool_next_seq; }
+// The running counter, set to whatever a drifted node held. Nothing in the sketch sets it this
+// way; it stands in for the undercount nyquist showed (backlog=3 declared on a batch of 8).
+void sim_force_backlog(uint32_t n) { spool_backlog_records = n; }
 int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
 int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
              int *code, size_t *receipt_len) {
@@ -676,3 +680,99 @@ def test_an_accepted_post_whose_receipt_comes_in_a_later_record_is_acked(sim):
 def test_a_refused_post_is_not_acked_whatever_its_body(sim):
     rsp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
     assert _post(sim, rsp, len(rsp), 0, 60_000) == (0, 404, 9)
+
+
+# ------------------------------------------------- the backlog is the card's, not a running count
+
+def test_a_low_backlog_counter_no_longer_strands_records(sim):
+    # nyquist 2026-12-16: a batch declared backlog=3 while carrying 8, and seg-0001-0040 kept 2
+    # records that were never sent. The old code subtracted the 8 acked from 3, clamped to 0, and
+    # spool_pump() stops at 0. Now the count is recomputed from the segments after every ack.
+    n = _boot(sim, 3, per_seg=10)
+    sim.sim_force_backlog(3)
+    sim.sim_pass()                     # under a full batch: this pass arms the flush timer
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()
+    assert (sim.sim_acked(), sim.sim_backlog(), sim.sim_oldest()) == (8, n - 8, 9)
+    for _ in range(4):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_backlog(), sim.sim_file_count()) == (n, 0, 0)
+
+
+def test_twin_an_exact_counter_drains_the_same_way(sim):
+    n = _boot(sim, 3, per_seg=10)
+    for _ in range(5):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_backlog(), sim.sim_file_count()) == (n, 0, 0)
+
+
+def test_a_high_counter_with_nothing_left_settles_to_zero_without_posting(sim):
+    n = _drain(sim)
+    posts = sim.sim_post_count()
+    sim.sim_force_backlog(5)
+    sim.sim_pass()                     # arms the flush timer
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()                     # collect reads every segment and finds nothing
+    assert (sim.sim_post_count() - posts, sim.sim_backlog(), sim.sim_oldest()) == (0, 0, n + 1)
+
+
+def test_listed_segments_with_nothing_unacked_settle_a_high_counter(sim):
+    # Segments whose removes failed stay listed, fully acknowledged: collect reads them all,
+    # gathers nothing, and the count says so instead of retrying on every pass.
+    n = _boot(sim, 3, per_seg=10)
+    sim.sim_set(7, 1, 0, 1)            # removes fail
+    for _ in range(5):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_segments(), sim.sim_backlog()) == (n, 3, 0)
+    posts = sim.sim_post_count()
+    sim.sim_force_backlog(5)
+    sim.sim_pass()
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()
+    assert (sim.sim_post_count() - posts, sim.sim_backlog(), sim.sim_oldest()) == (0, 0, n + 1)
+
+
+def test_appends_count_from_the_segments(sim):
+    n = _boot(sim, 3, per_seg=10, acked=25)
+    assert sim.sim_backlog() == 5
+    assert sim.sim_append(3) == 3
+    assert (sim.sim_backlog(), sim.sim_next_seq(), sim.sim_oldest()) == (8, n + 4, 26)
+
+
+@pytest.fixture(scope="module")
+def unacked(tmp_path_factory):
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no cc on PATH: spool_push.h could not be compiled")
+    d = tmp_path_factory.mktemp("spool_unacked")
+    (d / "w.c").write_text(
+        '#include "spool_push.h"\n'
+        "unsigned w_un(unsigned f, unsigned l, unsigned r, unsigned a)"
+        "{ return hear_spool_unacked_in_segment(f, l, r, a); }\n"
+        "unsigned w_old(unsigned f, unsigned l, unsigned r, unsigned a)"
+        "{ return hear_spool_oldest_unacked_in_segment(f, l, r, a); }\n")
+    so = d / "w.so"
+    r = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Werror", "-I", str(FW),
+                        str(d / "w.c"), "-o", str(so)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lib = ctypes.CDLL(str(so))
+    for name in ("w_un", "w_old"):
+        getattr(lib, name).argtypes = [ctypes.c_uint32] * 4
+        getattr(lib, name).restype = ctypes.c_uint32
+    return lib
+
+
+@pytest.mark.parametrize("first,last,records,acked,want,oldest", [
+    (11, 20, 10, 20, 0, 0),     # last == watermark: all acked
+    (11, 20, 10, 19, 1, 20),    # one left
+    (11, 20, 10, 10, 10, 11),   # first is the next one: all of it
+    (11, 20, 10, 0, 10, 11),
+    (11, 20, 10, 14, 6, 15),    # partway
+    (11, 20, 5, 12, 5, 13),     # gaps (records lost to corruption): capped at records
+    (11, 20, 10, 11, 9, 12),    # watermark AT first: first is acked, nine left
+    (11, 20, 0, 15, 0, 0),      # an empty segment holds nothing
+    (11, 20, 0, 0, 0, 0),       # an empty segment holds nothing
+])
+def test_unacked_in_a_segment(unacked, first, last, records, acked, want, oldest):
+    assert (unacked.w_un(first, last, records, acked),
+            unacked.w_old(first, last, records, acked)) == (want, oldest)
