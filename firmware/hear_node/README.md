@@ -188,6 +188,19 @@ connect + TLS handshake + write blocked the audio core and every node lost 0.25-
 while exchanges ran, plus the task's spare stack (`stack_free`), exchanges run inline because the
 task could not be created (`inline`), and exchanges that outlived the 60 s limit (`wedged`).
 
+The routine card writes also run on that task now:
+- the 30 s health tick's card work (free-space walk, scene close, prune, the `health.csv` append);
+- the scene rows;
+- the detection flush.
+
+`scene_emit()` runs inside the audio pump, so it only queues its row in PSRAM, and `loop()` hands the queue to the task.
+
+Before this change, nyquist lost 1-2 seconds of audio in every 30 s health interval, with pushes already off the audio path. `/status sd_jobs` reports, per kind (`scene`, `tick`, `health`, `dets`):
+- the last and worst job time (`ms`, `max_ms`);
+- `drop_samples` lost while jobs of that kind ran.
+
+`sd_jobs` also reports `inline` and the scene queue: rows waiting, the most ever waiting, buffers written in place because they filled inside a long handler (`direct`), and rows dropped because a buffer filled while a card job ran (`drop`).
+
 ⚠️**Three headers changed in this build**, so the first boot after flashing rolls `dets.csv`,
 `health.csv` and `scene.csv` aside to their `-prev.csv` names. `csv_open` does `SD.remove(prev)`
 *first*, so an existing `-prev.csv` is destroyed rather than chained. **Pull the card's files before

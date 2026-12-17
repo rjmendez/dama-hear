@@ -169,7 +169,20 @@ static uint32_t sim_heap_base = 60000, sim_heap_dip = 0;
 static volatile int sim_in_tls = 0;
 static size_t heap_caps_get_free_size(unsigned) { return sim_heap_base - (sim_in_tls ? sim_heap_dip : 0); }
 
+// Defined with the scene queue in the sketch (scene_queue_row reads it inside audio_pump()).
+static volatile bool sd_job_busy = false;
+
 %(transport)s
+
+// ---- card jobs, scripted: a card operation that blocks for s_card ms ---------------------------
+static uint32_t s_card = 0; static int s_card_ok = 1;
+static int s_card_on_task = -1, s_card_saw_busy = -1;
+static bool sim_card_job(void *arg) {
+  s_card_on_task = net_on_task() ? 1 : 0;
+  s_card_saw_busy = sd_job_busy ? 1 : 0;
+  sim_block(*(uint32_t *)arg);
+  return s_card_ok != 0;
+}
 
 // ---- the exchanges, scripted: they block for the phase times and report the code ------------
 static uint32_t s_connect = 0, s_write = 0, s_reply = 0; static int s_code = 202, s_connect_fail = 0;
@@ -237,6 +250,30 @@ void sim_stats_max(void) {
 }
 void sim_status(char *out, size_t cap) { net_status_json(out, cap); }
 unsigned sim_wedged(void) { return net_wedged; }
+// One card job of the given kind from loop(), blocking ms on the card.
+int sim_card(int kind, unsigned ms, int ok) {
+  { std::lock_guard<std::mutex> l(mu); sim_last_pump = sim_ms; sim_max_pump_gap = 0; }
+  s_card = ms; s_card_ok = ok;
+  int r = sd_run((uint8_t)kind, sim_card_job, &s_card);
+  uint64_t due = 0; stream_pump(&due);
+  return r;
+}
+int sim_card_on_task(void) { return s_card_on_task; }
+int sim_card_saw_busy(void) { return s_card_saw_busy; }
+int sim_busy_now(void) { return sd_job_busy ? 1 : 0; }
+unsigned sim_sd_stat(int kind, int field) {
+  const SdJobStat &s = sd_job_stat[kind];
+  const uint32_t v[] = {s.n, s.fail, s.ms, s.max_ms, s.drop_samples};
+  return v[field];
+}
+unsigned sim_sd_inline(void) { return sd_inline_jobs; }
+void sim_sd_stats_max(void) {
+  for (int k = 0; k < SDJ_KINDS; k++) memset(&sd_job_stat[k], 0xff, sizeof sd_job_stat[k]);
+  sd_inline_jobs = 0xffffffffu;
+}
+void sim_sd_status(char *out, size_t cap, unsigned a, unsigned b, unsigned c, unsigned d) {
+  sd_status_json(out, cap, a, b, c, d);
+}
 unsigned sim_inline(void) { return net_inline_jobs; }
 }
 """
@@ -258,6 +295,7 @@ def _build(tmp_path, tag):
     lib = ctypes.CDLL(str(so))
     lib.sim_push.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     lib.sim_status.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.sim_sd_status.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_uint] * 4
     return lib
 
 
@@ -431,3 +469,78 @@ class TestAWedgedTransportStillReboots:
         push(net, 0)
         assert (net.sim_now() - net.sim_feed_at(), net.sim_wedged()) == (1, 0)
         assert net.sim_now() - t0 == JOB_MAX_MS - 1000
+
+
+SD_FIELDS = ("n", "fail", "ms", "max_ms", "drop_samples")
+
+
+def sd_stats(lib, kind):
+    return {f: lib.sim_sd_stat(kind, i) for i, f in enumerate(SD_FIELDS)}
+
+
+# The card jobs measured on nyquist: the health tick and the scene reopen each blocked the
+# microphone for ~130 ms beyond the 30 ms DMA. 200 ms here.
+class TestCardJobsRunOffTheAudioPath:
+    @pytest.mark.parametrize("kind", [0, 1, 2, 3])
+    def test_the_microphone_is_drained_through_a_200_ms_card_job(self, net, kind):
+        t0 = net.sim_now()
+        assert net.sim_card(kind, 200, 1) == 1
+        assert (net.sim_now() - t0, net.sim_max_gap(), net.sim_drops()) == (200, 1, 0)
+        assert (net.sim_card_on_task(), net.sim_card_saw_busy(), net.sim_busy_now()) == (1, 1, 0)
+
+    def test_twin_inline_the_same_card_job_drops_what_it_blocks(self, inline):
+        inline.sim_clear_drops()
+        assert inline.sim_card(1, 200, 1) == 1
+        assert (inline.sim_max_gap(), inline.sim_drops(), inline.sim_card_on_task()) == (
+            200, (200 - 30) * 48, 0)
+        assert (inline.sim_sd_inline(), inline.sim_card_saw_busy(), inline.sim_busy_now()) == (1, 1, 0)
+
+    def test_card_jobs_and_pushes_share_one_task(self, net):
+        net.sim_script(1, 1, 1, 202, 0)
+        push(net, 0)
+        net.sim_card(0, 5, 1)
+        net.sim_card(3, 5, 1)
+        assert net.sim_created() == 1
+
+    def test_per_kind_stats_are_exact(self, net):
+        net.sim_card(2, 40, 1)
+        net.sim_card(2, 90, 0)
+        net.sim_card(2, 10, 1)
+        assert sd_stats(net, 2) == {"n": 3, "fail": 1, "ms": 10, "max_ms": 90, "drop_samples": 0}
+        assert sd_stats(net, 0) == {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0}
+
+    def test_audio_lost_to_another_cause_during_a_card_job_is_charged_to_its_kind(self, net):
+        net.sim_inject_drop(50, 777)
+        net.sim_card(3, 200, 1)
+        assert (sd_stats(net, 3)["drop_samples"], sd_stats(net, 1)["drop_samples"]) == (777, 0)
+
+    def test_twin_no_loss_charges_nothing(self, net):
+        net.sim_card(3, 200, 1)
+        assert sd_stats(net, 3)["drop_samples"] == 0
+
+    def test_status_json_is_exact(self, net):
+        net.sim_card(0, 12, 1)
+        buf = ctypes.create_string_buffer(560)
+        net.sim_sd_status(buf, 560, 3, 7, 1, 2)
+        assert json.loads(buf.value.decode()) == {
+            "inline": 0,
+            "scene": {"n": 1, "fail": 0, "ms": 12, "max_ms": 12, "drop_samples": 0},
+            "tick": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
+            "health": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
+            "dets": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
+            "queue": {"rows": 3, "rows_max": 7, "direct": 1, "drop": 2}}
+
+    def test_the_widest_status_fits_the_buffer_status_json_gives_it(self, net):
+        cap = int(re.search(r"char sd_json\[(\d+)\];", CODE).group(1))     # status_json's own size
+        net.sim_sd_stats_max()
+        buf = ctypes.create_string_buffer(cap)
+        net.sim_sd_status(buf, cap, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff)
+        doc = json.loads(buf.value.decode())
+        assert (doc["queue"]["drop"], doc["dets"]["max_ms"], doc["inline"]) == (
+            4294967295, 4294967295, 4294967295)
+
+    def test_twin_a_buffer_too_small_says_null_rather_than_cut_json(self, net):
+        net.sim_sd_stats_max()
+        buf = ctypes.create_string_buffer(400)
+        net.sim_sd_status(buf, 400, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff)
+        assert buf.value == b"null"
