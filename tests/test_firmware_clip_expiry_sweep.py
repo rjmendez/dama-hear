@@ -39,7 +39,7 @@ def _card_code():
     """The two other places that delete or rename the dets files under the sweep: csv_open()'s
     header roll, and the free-space eviction (sd_cache_key() .. sd_cache_prune())."""
     src = INO.read_text(encoding="utf-8")
-    roll = src[src.index("static File csv_open("):src.index("static void scene_emit(")]
+    roll = src[src.index("static File csv_open("):src.index("static void scene_write_row(")]
     prune = src[src.index("static void sd_cache_key("):src.index("static int clip_ent_cmp(")]
     return roll + prune
 

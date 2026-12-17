@@ -2407,16 +2407,10 @@ static File csv_open(const char *path, const char *prev, const char *hdr) {
   return f;
 }
 
-static void scene_emit() {
-  scene_fft_us_last = scene_fft_us;
-  if (scene_fft_us > scene_fft_us_max) scene_fft_us_max = scene_fft_us;
-  scene_fft_us = 0;
-  scene_rows++;
-  uint32_t start = scene_start;
-  int64_t utc = 0;
-  sample_to_utc(start, &utc);               // 0 = no PPS anchor yet, same convention as dets.csv
-  float ref = scene_db[0];
-  for (int i = 1; i < MELS_BANDS * SCENE_SLICES; i++) if (scene_db[i] > ref) ref = scene_db[i];
+// One row to the card: the day's file, rolled and reopened as needed, then appended. Runs on the
+// worker task through scene_q_pump(); on the pump itself only when the queue overflows inside a
+// long handler, or when there is no PSRAM for the queue -- the old path, unchanged.
+static void scene_write_row(int64_t utc, const char *line, int m) {
   if (!sd_ok) return;
   // One file per UTC day. Reopened when the date rolls, so a capture spanning midnight lands in
   // two files rather than one that has to be split later by whoever reads it.
@@ -2449,6 +2443,84 @@ static void scene_emit() {
     // never existed.
     if (!scenef) { if (sd_streaming) scene_stream_skip++; else scene_write_fail++; return; }
   }
+  // Short write closes the handle so the next row reopens, exactly as det_flush does: leaving it
+  // open turns a transient card error into a permanent silent stop.
+  if (scenef.write((const uint8_t *)line, m) != (size_t)m) { scene_write_fail++; scenef.close(); }
+  else scene_written++;
+}
+
+// ---------------------------------------------------------------- scene rows, off the audio path
+// ⚠️scene_emit() RUNS INSIDE audio_pump(), and it used to write the card there. Every 30 s the
+// health tick closes the scene handle (and the tick itself ran on loop()), so the next row reopened
+// it from inside the pump: sd_cache_prune + csv_open (exists, read the header, open for append)
+// on the core that drains a 30 ms DMA. Measured 2026-12-16 on nyquist (a369fee, pushes already
+// off the audio path, push_net drop_samples 0): 1-2 dropped seconds in every 30 s health
+// interval, ~3,300 samples per interval, from the first interval of the boot; kasami, same build, no
+// card: 1 dropped second in 1,432 s.
+//
+// Rows are now queued here, in PSRAM, as [utc int64][len uint16][bytes], and written by
+// scene_q_pump() from loop() through sd_run(): on the worker task while loop() keeps the
+// microphone drained. Two buffers: the pump fills one while the job writes the other, so the
+// two never share a byte and no lock is needed. A buffer that fills (a handler pumping audio for
+// longer than SCENE_Q_B holds) is written in place, in order, exactly as before -- unless a card
+// job is running, when the row is dropped and counted rather than touch the card from two tasks.
+#define SCENE_Q_B 12288u
+#define SCENE_Q_HDR 10u
+static uint8_t *scene_q[2] = {NULL, NULL};
+static uint32_t scene_q_len[2] = {0, 0};
+static uint8_t  scene_q_fill = 0;
+static bool     scene_q_failed = false;
+static uint32_t scene_q_rows_now = 0, scene_q_rows_max = 0, scene_q_direct = 0, scene_q_drop = 0;
+static volatile bool sd_job_busy = false;   // sd_run() has a card job out on the worker task
+
+static bool scene_q_ready() {
+  if (scene_q[0] && scene_q[1]) return true;
+  if (scene_q_failed) return false;
+  for (int b = 0; b < 2; b++)
+    if (!scene_q[b]) scene_q[b] = (uint8_t *)heap_caps_malloc(SCENE_Q_B, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (scene_q[0] && scene_q[1]) return true;
+  for (int b = 0; b < 2; b++) { free(scene_q[b]); scene_q[b] = NULL; }
+  scene_q_failed = true;
+  return false;
+}
+
+static void scene_rows_write(const uint8_t *q, uint32_t len) {
+  for (uint32_t o = 0; o + SCENE_Q_HDR <= len;) {
+    int64_t utc; uint16_t m;
+    memcpy(&utc, q + o, 8); memcpy(&m, q + o + 8, 2);
+    scene_write_row(utc, (const char *)q + o + SCENE_Q_HDR, m);
+    o += SCENE_Q_HDR + m;
+  }
+}
+
+static void scene_queue_row(int64_t utc, const char *line, int m) {
+  if (!scene_q_ready()) { scene_write_row(utc, line, m); return; }
+  uint8_t *q = scene_q[scene_q_fill];
+  uint32_t &n = scene_q_len[scene_q_fill];
+  if (n + SCENE_Q_HDR + (uint32_t)m > SCENE_Q_B) {
+    if (sd_job_busy) { scene_q_drop++; return; }
+    scene_q_direct++;
+    scene_rows_write(q, n);
+    n = 0; scene_q_rows_now = 0;
+  }
+  uint16_t mm = (uint16_t)m;
+  memcpy(q + n, &utc, 8); memcpy(q + n + 8, &mm, 2); memcpy(q + n + SCENE_Q_HDR, line, m);
+  n += SCENE_Q_HDR + (uint32_t)m;
+  if (++scene_q_rows_now > scene_q_rows_max) scene_q_rows_max = scene_q_rows_now;
+}
+// ---------------------------------------------------------------- end scene rows
+
+static void scene_emit() {
+  scene_fft_us_last = scene_fft_us;
+  if (scene_fft_us > scene_fft_us_max) scene_fft_us_max = scene_fft_us;
+  scene_fft_us = 0;
+  scene_rows++;
+  uint32_t start = scene_start;
+  int64_t utc = 0;
+  sample_to_utc(start, &utc);               // 0 = no PPS anchor yet, same convention as dets.csv
+  float ref = scene_db[0];
+  for (int i = 1; i < MELS_BANDS * SCENE_SLICES; i++) if (scene_db[i] > ref) ref = scene_db[i];
+  if (!sd_ok) return;
   char line[MELS_BANDS * SCENE_SLICES * 2 + 192];
   int m = snprintf(line, sizeof line, "%s,%lld,%lu,%lu,%d,%d,%d,%d,%d,%lu,",
                    node_id, (long long)utc, (unsigned long)((millis() - boot_ms) / 1000),
@@ -2464,10 +2536,7 @@ static void scene_emit() {
   int add = snprintf(line + m, sizeof line - m, ",%.1f,%.1f", MELS_F_LO, MELS_F_HI);
   if (add > 0) m += (add < (int)sizeof line - m) ? add : ((int)sizeof line - m - 1);
   line[m++] = '\n';
-  // Short write closes the handle so the next row reopens, exactly as det_flush does: leaving it
-  // open turns a transient card error into a permanent silent stop.
-  if (scenef.write((const uint8_t *)line, m) != (size_t)m) { scene_write_fail++; scenef.close(); }
-  else scene_written++;
+  scene_queue_row(utc, line, m);
 }
 
 // One 256-sample frame into the slice accumulator. Shares fft_re/fft_im with sketch_frame, which
@@ -2649,6 +2718,30 @@ static void net_note(uint8_t kind, bool ok, uint32_t t0, uint32_t t_end, uint32_
   st.drop_samples += drop_samples - drop0;
 }
 
+// Hands fn to the task and keeps the microphone drained until it is done. A job that never returns
+// stops the watchdog feed after HEAR_NET_JOB_MAX_MS. heap_low, when given, tracks the lowest free
+// internal heap seen while parked.
+static bool net_park(bool (*fn)(void *), void *arg, uint32_t t0, uint32_t *heap_low) {
+  net_job = fn; net_job_arg = arg;
+  xSemaphoreGive(net_go);
+  uint64_t due = stream_start();
+  bool fed = true;
+  while (xSemaphoreTake(net_done, 0) != pdTRUE) {
+    if (fed && (uint32_t)(millis() - t0) >= HEAR_NET_JOB_MAX_MS) {
+      fed = false; net_wedged++;
+      logf("push  transport wedged %lu ms: watchdog feed stopped\n", (unsigned long)(millis() - t0));
+    }
+    if (fed) boot_wdt_service();
+    if (i2s_up) stream_pump(&due);
+    if (heap_low) {
+      uint32_t hf = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+      if (hf < *heap_low) *heap_low = hf;
+    }
+    delay(1);
+  }
+  return net_job_ok;
+}
+
 // Runs one exchange on the transport task and keeps the microphone drained until it is done.
 static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
   uint32_t t0 = millis(), drop0 = drop_samples;
@@ -2662,25 +2755,62 @@ static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
     net_inline_jobs++;
     ok = fn(arg);
   } else {
-    net_job = fn; net_job_arg = arg;
-    xSemaphoreGive(net_go);
-    uint64_t due = stream_start();
-    bool fed = true;
-    while (xSemaphoreTake(net_done, 0) != pdTRUE) {
-      if (fed && (uint32_t)(millis() - t0) >= HEAR_NET_JOB_MAX_MS) {
-        fed = false; net_wedged++;
-        logf("push  transport wedged %lu ms: watchdog feed stopped\n", (unsigned long)(millis() - t0));
-      }
-      if (fed) boot_wdt_service();
-      if (i2s_up) stream_pump(&due);
-      uint32_t hf = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-      if (hf < heap_low) heap_low = hf;
-      delay(1);
-    }
-    ok = net_job_ok;
+    ok = net_park(fn, arg, t0, &heap_low);
   }
   net_note(kind, ok, t0, millis(), drop0, heap_low);
   return ok;
+}
+
+// ---- card jobs on the same task. The card is the other thing loop() used to block on: the 30 s
+// health tick (free-space walk, scene close, prune, health.csv open + append + close), the scene
+// rows (scene_q_pump), and the detection flush. Same rule as the exchanges -- loop() is parked,
+// so the job has the card and every handle to itself -- with one addition: audio_pump() still
+// runs, and scene_emit() inside it only queues while sd_job_busy is set (scene_queue_row).
+enum { SDJ_SCENE = 0, SDJ_TICK = 1, SDJ_HEALTH = 2, SDJ_DETS = 3, SDJ_KINDS = 4 };
+struct SdJobStat { uint32_t n, fail, ms, max_ms, drop_samples; };
+static SdJobStat sd_job_stat[SDJ_KINDS];
+static uint32_t sd_inline_jobs = 0;
+
+static bool sd_run(uint8_t kind, bool (*fn)(void *), void *arg) {
+  uint32_t t0 = millis(), drop0 = drop_samples;
+  bool ok;
+  sd_job_busy = true;
+  if (!net_start()) {            // no task: inline, as before
+    sd_inline_jobs++;
+    ok = fn(arg);
+  } else {
+    ok = net_park(fn, arg, t0, NULL);
+  }
+  sd_job_busy = false;
+  SdJobStat &st = sd_job_stat[kind];
+  st.n++;
+  if (!ok) st.fail++;
+  st.ms = millis() - t0;
+  if (st.ms > st.max_ms) st.max_ms = st.ms;
+  st.drop_samples += drop_samples - drop0;
+  return ok;
+}
+
+// /status "sd_jobs": per kind, the last job's wall time and the worst, audio dropped while jobs of
+// that kind ran, plus the scene queue (rows waiting now, the most ever waiting, buffers written in
+// place because they filled, rows dropped because they filled while a card job ran).
+static void sd_status_json(char *out, size_t cap, uint32_t q_rows, uint32_t q_max,
+                           uint32_t q_direct, uint32_t q_drop) {
+  static const char *const names[SDJ_KINDS] = {"scene", "tick", "health", "dets"};
+  int n = snprintf(out, cap, "{\"inline\":%lu", (unsigned long)sd_inline_jobs);
+  for (int k = 0; k < SDJ_KINDS && n > 0 && (size_t)n < cap; k++) {
+    const SdJobStat &st = sd_job_stat[k];
+    n += snprintf(out + n, cap - n,
+                  ",\"%s\":{\"n\":%lu,\"fail\":%lu,\"ms\":%lu,\"max_ms\":%lu,\"drop_samples\":%lu}",
+                  names[k], (unsigned long)st.n, (unsigned long)st.fail, (unsigned long)st.ms,
+                  (unsigned long)st.max_ms, (unsigned long)st.drop_samples);
+  }
+  if (n > 0 && (size_t)n < cap)
+    n += snprintf(out + n, cap - n,
+                  ",\"queue\":{\"rows\":%lu,\"rows_max\":%lu,\"direct\":%lu,\"drop\":%lu}}",
+                  (unsigned long)q_rows, (unsigned long)q_max, (unsigned long)q_direct,
+                  (unsigned long)q_drop);
+  if (n <= 0 || (size_t)n >= cap) snprintf(out, cap, "null");
 }
 
 // /status "push_net": the per-kind phase timings of the last exchange (and their maxima), audio
@@ -2708,6 +2838,24 @@ static void net_status_json(char *out, size_t cap) {
   else snprintf(out, cap, "null");
 }
 // ---------------------------------------------------------------- end push transport
+
+// ---------------------------------------------------------------- scene rows, the card side
+// From loop(): hand the filled buffer to a card job and let the pump fill the other one.
+static bool scene_q_job(void *arg) {
+  uint8_t b = *(uint8_t *)arg;
+  scene_rows_write(scene_q[b], scene_q_len[b]);
+  scene_q_len[b] = 0;
+  return true;
+}
+static void scene_q_pump() {
+  if (!scene_q[0] || !scene_q[1]) return;
+  uint8_t b = scene_q_fill;
+  if (!scene_q_len[b]) return;
+  scene_q_fill = (uint8_t)(b ^ 1);
+  scene_q_rows_now = 0;
+  sd_run(SDJ_SCENE, scene_q_job, &b);
+}
+// ---------------------------------------------------------------- end scene rows, the card side
 
 static void gps_wait_ms(uint32_t ms) {
   // ⚠️ALSO SERVICES THE BOOT WATCHDOG. gps_wait_ms() is called both at boot (gps_listen's
@@ -4872,6 +5020,9 @@ static double measured_fs() {
 static String status_json(bool full) {
   char net_json[920];
   net_status_json(net_json, sizeof net_json);
+  char sd_json[560];
+  sd_status_json(sd_json, sizeof sd_json, scene_q_rows_now, scene_q_rows_max, scene_q_direct,
+                 scene_q_drop);
   char push_sha8[9];
   push_token_sha8(push_sha8);
   double fs = measured_fs();
@@ -5041,7 +5192,7 @@ static String status_json(bool full) {
     "\"acked_seq\":%lu,\"next_seq\":%lu,\"oldest_seq\":%lu,\"segments\":%u,"
     "\"failures\":%lu,\"last_code\":%d,\"last_attempt_s\":%lu,\"last_ok_s\":%lu,\"sends_ok\":%lu},"
     // per-exchange phase timings and the audio dropped while exchanges ran (net_status_json)
-    "\"push_net\":%s,"
+    "\"push_net\":%s,\"sd_jobs\":%s,"
     "\"env\":{\"temp_c\":%s,\"press_hpa\":%s,\"c_mps\":%s,\"rh_pct\":%s,\"reads\":%lu,\"fail\":%lu},"
     "\"sd\":%s,\"sd_free_mb\":%lu,\"sd_total_mb\":%lu,"
     "\"cache\":{\"target_free_mb\":%lu,\"target_pct\":%u,\"evicted_files\":%lu,"
@@ -5145,7 +5296,7 @@ static String status_json(bool full) {
     (unsigned long)spool_failures, spool_last_code,
     (unsigned long)spool_last_attempt_s, (unsigned long)spool_last_ok_s,
     (unsigned long)spool_sends_ok,
-    net_json,
+    net_json, sd_json,
     envs_t, envs_p, envs_c, envs_h, (unsigned long)bmp_reads, (unsigned long)bmp_fail,
     sd_ok ? "true" : "false",
     (unsigned long)(sd_ok ? (SD.totalBytes() - SD.usedBytes()) / 1048576UL : 0UL),
@@ -6848,8 +6999,9 @@ static void sketch_pump() {
     if (!sk_window_landed(g_acq, start, SKETCH_SPAN)) {
       // not yet. If it never comes -- capture stalled -- the row must still be able to leave.
       if ((millis() - boot_ms) / 1000 - d.uptime_s > CLIP_WAIT_MAX_S) {
-        d.flags |= 0x0002; d.sk_st = 1;
+        d.flags |= 0x0002;
         memset(d.frame, 0, sizeof d.frame);
+        __atomic_store_n(&d.sk_st, (uint8_t)1, __ATOMIC_RELEASE);   // after the frame: det_flush reads it from the worker
       }
       return;
     }
@@ -6869,18 +7021,25 @@ static void sketch_pump() {
     // roll. A phone does not have this asymmetry; a node frame is otherwise identical to one.
     sketch_frame(d.frame, start, (uint32_t)d.us_since_pps,
                  (uint16_t)abs((int)d.trigger), d.flags);
-    d.sk_st = 1;
+    __atomic_store_n(&d.sk_st, (uint8_t)1, __ATOMIC_RELEASE);   // after the frame: det_flush reads it from the worker
   }
 }
 
+// det_n as loop() read it when it started this flush (det_flush_run). The flush runs on the worker
+// task while audio_pump() keeps adding detections: a slot at or past this index may still be
+// being filled, so the flush never reads one.
+static uint32_t det_n_flush = 0;
+
 static void det_flush() {
+  const uint32_t det_n = det_n_flush;
   if (!sd_ok || det_flushed == det_n) return;
   // Peek before opening anything. The oldest unflushed detection blocks the whole batch while its
   // clip resolves, and reaching csv_open only to break out of the write loop would pay a 20-50 ms
   // open once a second for as long as that lasts.
   { uint32_t f0 = det_flushed;
     if (det_n > det_cap && det_n - det_cap > f0) f0 = det_n - det_cap;
-    if (dets[f0 % det_cap].clip_st == CLIP_PENDING || !dets[f0 % det_cap].sk_st) return; }
+    if (dets[f0 % det_cap].clip_st == CLIP_PENDING ||
+        !__atomic_load_n(&dets[f0 % det_cap].sk_st, __ATOMIC_ACQUIRE)) return; }
   sd_cache_prune(16u * sizeof(((Det *)0)->frame) + 8192u, detf ? "/dets.csv" : NULL);
   if (!detf) {
     // The old det_hdr_done latch is gone: it was set even when the header had NOT been written,
@@ -6901,7 +7060,9 @@ static void det_flush() {
     // so the delay a detection can suffer is ~10 s against the 1 s it used to be; the cost is
     // that a power cut inside that window loses the row, and det_n vs det_written in health.csv
     // is where that would show. Break, not continue: the file is append-only and in-order.
-    if (d.clip_st == CLIP_PENDING || !d.sk_st) break;
+    // sk_st is stored with release by sketch_pump(), which runs on loop() meanwhile: seeing it
+    // set means the frame it guards is complete.
+    if (d.clip_st == CLIP_PENDING || !__atomic_load_n(&d.sk_st, __ATOMIC_ACQUIRE)) break;
     char line[MELIMP_FRAME_BYTES * 2 + 320];
     int m = snprintf(line, sizeof line, "%s,%lld,%lu,%lu,%lu,%ld,%d,%u,%.3f,%lu,",
                      node_id,
@@ -6939,6 +7100,13 @@ static void det_flush() {
   }
   detf.flush();          // commit: the plug timer can cut power between any two loop iterations
   if (wrote) push_mark_dets_ready(wrote);
+}
+
+static bool det_flush_job(void *) { det_flush(); return true; }
+static void det_flush_run() {
+  if (!sd_ok || det_flushed == det_n) return;
+  det_n_flush = det_n;
+  sd_run(SDJ_DETS, det_flush_job, NULL);
 }
 
 static int16_t blk[ABLOCK];             // one I2S read, at FS_ACQ
@@ -7219,6 +7387,48 @@ static void prov_serial_poll() {
   }
 }
 
+// ---------------------------------------------------------------- the 30 s health tick's card work
+// Both halves used to run on loop(), blocking the microphone; measured cost on nyquist: 1-2
+// dropped seconds per 30 s (see "scene rows, off the audio path"). Now card jobs (sd_run).
+static uint32_t clip_budget_last = 0;    // clip_budget_left() as of the last tick
+// The clip budget's live floor. Sampled here and nowhere else: SD.usedBytes() is a free-cluster
+// walk on FATFS, and clip_pump() reads the cached value instead of calling it per clip.
+// Close the scene handle before the proactive prune: if the current day is the only large object
+// left on a tiny card, deleting the oldest rows it contains is safer than letting the next writes
+// fail. The next scene job reopens/recreates it.
+static bool sd_tick_job(void *) {
+  sd_free_mb_last = (uint32_t)((SD.totalBytes() - SD.usedBytes()) / 1048576UL);
+  if (scenef) { scenef.flush(); scenef.close(); }
+  sd_cache_prune(4096u, NULL);
+  clip_budget_last = clip_budget_left();
+  return true;
+}
+// One health row, formatted on loop() into a PSRAM line (allocated once; plain malloc if PSRAM
+// refuses), written by sd_health_job. 2048 B: the widest row the format can produce is checked
+// against it in tests/test_firmware_csv_schema.py.
+#define HEALTH_LINE_MAX 2048u
+static char *health_line = NULL;
+static int health_line_len = 0;
+static bool health_line_ready() {
+  if (!health_line) health_line = (char *)heap_caps_malloc(HEALTH_LINE_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!health_line) health_line = (char *)malloc(HEALTH_LINE_MAX);
+  return health_line != NULL;
+}
+// Silently changing the column count of an existing file makes every row in it ambiguous, so a
+// schema change rolls the file rather than appending wider rows. The roll's rename is what made
+// the header bug bite: before it, /health.csv always existed at open time so stat() succeeded and
+// size() was real; the rename made the very next open a CREATE, the one path that reaches the
+// uninitialised _stat. csv_open handles all of it, and handles it identically for all three
+// records.
+static bool sd_health_job(void *) {
+  File f = csv_open("/health.csv", "/health-prev.csv", HEALTH_HDR);
+  if (!f) return false;
+  bool ok = f.write((const uint8_t *)health_line, (size_t)health_line_len) == (size_t)health_line_len;
+  f.close();
+  return ok;
+}
+// ---------------------------------------------------------------- end health tick card work
+
 void loop() {
   { static uint32_t last_us = 0;
     uint32_t now = micros();
@@ -7419,9 +7629,10 @@ void loop() {
     if (millis() - last_env > 5000) { last_env = millis(); bmp_read(); }   // variable this slow
   }
 
+  scene_q_pump();                                 // the rows scene_emit() queued, written off the pump
   sketch_pump();                                  // before the flush: it gates what may be written
   { static uint32_t last_fl = 0;                  // batch, so the stall is once a second not once a hit
-    if (det_n != det_flushed && millis() - last_fl > 1000) { last_fl = millis(); det_flush(); }
+    if (det_n != det_flushed && millis() - last_fl > 1000) { last_fl = millis(); det_flush_run(); }
   }
 
   while (Serial1.available()) {
@@ -7476,10 +7687,8 @@ void loop() {
   static uint32_t last = 0;
   if (millis() - last > 30000) {
     last = millis();
-    // The clip budget's live floor. Sampled here and nowhere else: SD.usedBytes() is a free-
-    // cluster walk on FATFS whose cost on this card is unmeasured, and the health row was already
-    // paying for one call. clip_pump() reads the cached value instead of calling it per clip.
-    if (sd_ok) sd_free_mb_last = (uint32_t)((SD.totalBytes() - SD.usedBytes()) / 1048576UL);
+    // The card half of the tick (free space, scene close, prune) as a card job: see sd_tick_job.
+    if (sd_ok) sd_run(SDJ_TICK, sd_tick_job, NULL);
     double fs = measured_fs();
     uint32_t up = (millis() - boot_ms) / 1000;
     logf("[%6lus] fix %d/%d sats  tAcc %lu ns  pps %lu (%lu bad)  spread %ld us\n",
@@ -7487,19 +7696,9 @@ void loop() {
                   (unsigned long)pps_count, (unsigned long)pps_glitch,
                   (long)(pps_count > 1 ? (long)pps_int_max - (long)pps_int_min : 0));
     if (sd_ok) {   // the radio is a convenience; the card is the record
-      // Close the scene handle before the proactive prune: if the current day is the only large
-      // object left on a tiny card, deleting the oldest rows it contains is safer than letting the
-      // next writes fail. scene_emit() will reopen/recreate it on the next row.
-      if (scenef) { scenef.flush(); scenef.close(); }
-      sd_cache_prune(4096u, NULL);
-      // Silently changing the column count of an existing file makes every row in it ambiguous,
-      // so a schema change rolls the file rather than appending wider rows.
-      // The roll's rename is what made the header bug bite: before it, /health.csv always existed
-      // at open time so stat() succeeded and size() was real; the rename made the very next open a
-      // CREATE, the one path that reaches the uninitialised _stat. csv_open handles all of it, and
-      // handles it identically for all three records.
-      File f = csv_open("/health.csv", "/health-prev.csv", HEALTH_HDR);
-      if (f) {
+      // The row is formatted HERE, on loop(), where nothing else is changing the values it reads;
+      // only the card write goes to the worker (sd_health_job).
+      if (health_line_ready()) {
         int64_t tnow = 0; bool tok = local_to_utc((uint64_t)esp_timer_get_time(), &tnow);
         // An EMPTY field for a sensor that is not there, never a number. "nan" parses as a float
         // in some readers and as a string in others; 0.0 would read as a freezing reading. Empty is
@@ -7518,7 +7717,8 @@ void loop() {
           snprintf(mhe,  sizeof mhe,  "%.3f", pos_sum_hell / pos_n / 1000.0);
           snprintf(mhm,  sizeof mhm,  "%.3f", pos_sum_hmsl / pos_n / 1000.0);
         }
-        f.printf("%s,%lld,%d,%lu,%d,%d,%lu,%lu,%lu,%ld,%.4f,%lu,%.4f,"
+        int hn = snprintf(health_line, HEALTH_LINE_MAX,
+                 "%s,%lld,%d,%lu,%d,%d,%lu,%lu,%lu,%ld,%.4f,%lu,%.4f,"
                  "%.4f,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%.1f,%.0f,%lu,%d,%.0f,%.1f,%lu,%.1f,%lu,%lu,"
                  "%s,%s,%s,%s,"
                  "%.0f,%lu,%lu,%lu,%lu,%lu,%lu,%lu,"
@@ -7542,7 +7742,7 @@ void loop() {
                  g_floor, (unsigned long)clip_written, (unsigned long)clip_evicted,
                  (unsigned long)clip_skip_full,
                  (unsigned long)clip_skip_dedupe, (unsigned long)clip_skip_ring,
-                 (unsigned long)clip_fail, (unsigned long)clip_budget_left(),
+                 (unsigned long)clip_fail, (unsigned long)clip_budget_last,
                  pos_lat_e7 * 1e-7, pos_lon_e7 * 1e-7,
                  pos_hell_mm / 1000.0, pos_hmsl_mm / 1000.0,
                  pos_hacc_mm / 1000.0, pos_vacc_mm / 1000.0,
@@ -7554,15 +7754,20 @@ void loop() {
                  rssi_csv(), (unsigned long)hear_net_disconnects(), hear_net_last_reason(),
                  (unsigned long)(loop_max_us / 1000), (unsigned long)ESP.getMinFreeHeap(),
                  (unsigned long)stream_stall_n);
-        f.close();
+        if (hn > 0 && hn < (int)HEALTH_LINE_MAX) {
+          health_line_len = hn;
+          sd_run(SDJ_HEALTH, sd_health_job, NULL);
+        } else {                    // never written cut: a short row is a row with wrong columns
+          logf("sd    health row %d B does not fit HEALTH_LINE_MAX: not written\n", hn);
+        }
       }
-      // scene.csv is normally held open and written every 1.024 s; the proactive prune above
-      // closed it already, so the next scene_emit() reopens the handle. The exposure is still up
+      // scene.csv is normally held open and written every 1.024 s; the tick job closed it, so the
+      // next scene job reopens the handle. The exposure is still up
       // to 30 rows (~7 kB) if the plug timer cuts power mid-interval.
       env_peak_win = 0.0f;      // per-row peak, so a single loud event does not flatten the run
       env_e_max_win = 0.0f;
       loop_max_us = 0;
-      det_flush();              // never let the card lag the ring by more than a health interval
+      det_flush_run();          // never let the card lag the ring by more than a health interval
     }
   }
 }

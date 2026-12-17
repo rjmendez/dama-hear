@@ -96,12 +96,19 @@ def test_oldest_first_ordering_is_encoded_across_cache_categories():
 def test_writers_prune_before_opening_large_or_continuous_files():
     clip = _body("static void clip_pump")
     assert clip.index("sd_cache_prune(CLIP_BYTES") < clip.index("SD.open(path, FILE_WRITE)")
-    scene = _body("static void scene_emit")
+    scene = _body("static void scene_write_row")
     assert scene.index("sd_cache_prune(") < scene.index("csv_open(path, prev, SCENE_HDR)")
     det = _body("static void det_flush")
+    # the flush runs on the worker: it reads det_n as loop() saw it, never the live counter
+    assert det.index("const uint32_t det_n = det_n_flush;") < det.index("sd_cache_prune(")
     assert det.index("sd_cache_prune(") < det.index('csv_open("/dets.csv"')
+    # the health tick: the prune is in the tick job, which loop() runs before the health job
+    assert "sd_cache_prune(4096u" in _body("static bool sd_tick_job")
+    assert 'csv_open("/health.csv"' in _body("static bool sd_health_job")
     loop = _body("void loop")
-    assert loop.index("sd_cache_prune(4096u") < loop.index('csv_open("/health.csv"')
+    assert loop.index("sd_run(SDJ_TICK, sd_tick_job") < loop.index("sd_run(SDJ_HEALTH, sd_health_job")
+    # the queued scene rows are written from loop() on every pass, ahead of the detection flush
+    assert loop.index("scene_q_pump();") < loop.index("det_flush_run();")
 
 
 def test_the_hardcoded_64_mib_scene_only_pruner_is_gone():
