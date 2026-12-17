@@ -124,10 +124,19 @@ static int xSemaphoreTake(SemaphoreHandle_t s, uint32_t to) {
   s->v = false;
   return pdTRUE;
 }
-static int xTaskCreatePinnedToCore(void (*fn)(void *), const char *, unsigned stack, void *arg,
-                                   unsigned, TaskHandle_t *out, int core) {
+// Only the caps variant exists here: a build that falls back to an internal-RAM stack
+// (xTaskCreatePinnedToCore) does not compile against this harness.
+#define MALLOC_CAP_SPIRAM (1u << 10)
+#define MALLOC_CAP_8BIT   (1u << 2)
+static unsigned sim_task_caps = 0, sim_create_calls = 0;
+static int sim_psram = 1;
+static bool psramFound(void) { return sim_psram != 0; }
+static int xTaskCreatePinnedToCoreWithCaps(void (*fn)(void *), const char *, unsigned stack,
+                                           void *arg, unsigned, TaskHandle_t *out, int core,
+                                           unsigned caps) {
+  sim_create_calls++;
   if (sim_fail_create) return 0;
-  sim_tasks_created++; sim_task_stack = stack; sim_task_core = core;
+  sim_tasks_created++; sim_task_stack = stack; sim_task_core = core; sim_task_caps = caps;
   sim_task_handle = (void *)&sim_task_handle;
   *out = sim_task_handle;
   std::thread([fn, arg] { tl_self = sim_task_handle; fn(arg); }).detach();
@@ -153,6 +162,12 @@ static void stream_pump(uint64_t *) {
 }
 static void boot_wdt_service(void) { if (!tl_self) sim_last_feed = millis(); }
 static void logf(const char *, ...) {}
+// Internal heap as the exchange would draw it down: sim_heap_base, minus sim_heap_dip while the
+// transport is between its connect and write marks (the TLS session being set up).
+#define MALLOC_CAP_INTERNAL (1u << 11)
+static uint32_t sim_heap_base = 60000, sim_heap_dip = 0;
+static volatile int sim_in_tls = 0;
+static size_t heap_caps_get_free_size(unsigned) { return sim_heap_base - (sim_in_tls ? sim_heap_dip : 0); }
 
 %(transport)s
 
@@ -161,11 +176,13 @@ static uint32_t s_connect = 0, s_write = 0, s_reply = 0; static int s_code = 202
 static int s_ran_on_task = -1;
 static bool sim_exchange(int *code_out) {
   s_ran_on_task = net_on_task() ? 1 : 0;
+  sim_in_tls = 1;
   sim_block(s_connect);
-  if (s_connect_fail) { if (code_out) *code_out = -4; return false; }
+  if (s_connect_fail) { sim_in_tls = 0; if (code_out) *code_out = -4; return false; }
   net_mark(0);
   sim_block(s_write);
   net_mark(1);
+  sim_in_tls = 0;
   sim_block(s_reply);
   if (code_out) *code_out = s_code;
   return s_code >= 200 && s_code < 300;
@@ -183,6 +200,10 @@ void sim_script(unsigned c, unsigned w, unsigned r, int code, int cfail) {
   s_connect = c; s_write = w; s_reply = r; s_code = code; s_connect_fail = cfail;
 }
 void sim_fail_task_create(int f) { sim_fail_create = f; }
+void sim_set_psram(int p) { sim_psram = p; }
+void sim_heap(unsigned base, unsigned dip) { sim_heap_base = base; sim_heap_dip = dip; }
+unsigned sim_caps(void) { return sim_task_caps; }
+unsigned sim_create_attempts(void) { return sim_create_calls; }
 void sim_inject_drop(unsigned after_ms, unsigned n) { sim_inject_at = millis() + after_ms; sim_inject_n = n; }
 void sim_clear_drops(void) { drop_samples = 0; }
 // One push of the given kind from loop(): 0 heartbeat, 1 spool batch, 2 clip request.
@@ -207,7 +228,7 @@ int sim_core(void) { return sim_task_core; }
 unsigned sim_stat(int kind, int field) {
   const NetStat &s = net_stat[kind];
   const uint32_t v[] = {s.n, s.fail, s.connect_ms, s.write_ms, s.reply_ms, s.connect_max,
-                        s.write_max, s.reply_max, s.park_max, s.drop_samples};
+                        s.write_max, s.reply_max, s.park_max, s.drop_samples, s.heap_min};
   return v[field];
 }
 void sim_stats_max(void) {
@@ -221,7 +242,7 @@ unsigned sim_inline(void) { return net_inline_jobs; }
 """
 
 FIELDS = ("n", "fail", "connect_ms", "write_ms", "reply_ms", "connect_max", "write_max",
-          "reply_max", "park_max", "drop_samples")
+          "reply_max", "park_max", "drop_samples", "heap_min")
 
 
 def _build(tmp_path, tag):
@@ -282,11 +303,27 @@ class TestEveryPushRunsOffTheAudioPath:
             400, (400 - 30) * 48, 0)
         assert inline.sim_inline() == 1
 
-    def test_the_task_is_created_once_on_core_0_with_its_own_stack(self, net):
+    def test_the_task_is_created_once_on_core_0_with_its_stack_in_psram(self, net):
+        # heap_min on the fleet is 3-9 KiB: the 12 KiB stack must not come from internal RAM.
         net.sim_script(1, 1, 1, 202, 0)
         for kind in (0, 1, 2, 0):
             push(net, kind)
         assert (net.sim_created(), net.sim_core(), net.sim_stack()) == (1, 0, 12288)
+        assert net.sim_caps() == (1 << 10) | (1 << 2)          # MALLOC_CAP_SPIRAM | 8BIT
+
+    def test_without_psram_no_task_is_made_and_exchanges_run_inline(self, tmp_path):
+        lib = _build(tmp_path, "nopsram")
+        lib.sim_set_psram(0)
+        lib.sim_script(120, 30, 250, 202, 0)
+        assert push(lib, 0) == (1, 202)
+        assert (lib.sim_created(), lib.sim_create_attempts(), lib.sim_inline(),
+                lib.sim_ran_on_task()) == (0, 0, 1, 0)
+
+    def test_a_failed_psram_task_is_tried_once_then_every_push_runs_inline(self, inline):
+        inline.sim_script(1, 1, 1, 202, 0)
+        for kind in (0, 1, 2):
+            assert push(inline, kind) == (1, 202)
+        assert (inline.sim_create_attempts(), inline.sim_inline()) == (1, 3)
 
     def test_the_transport_thread_never_pumps_audio_itself(self, net):
         net.sim_script(120, 30, 250, 202, 0)
@@ -304,7 +341,8 @@ class TestPhaseTimings:
         push(net, 0)
         assert stats(net, 0) == {"n": 1, "fail": 0, "connect_ms": 120, "write_ms": 30,
                                  "reply_ms": 250, "connect_max": 120, "write_max": 30,
-                                 "reply_max": 250, "park_max": 400, "drop_samples": 0}
+                                 "reply_max": 250, "park_max": 400, "drop_samples": 0,
+                                 "heap_min": 60000}
 
     def test_audio_lost_while_an_exchange_runs_is_charged_to_that_push_kind(self, net):
         net.sim_script(120, 30, 250, 202, 0)
@@ -317,6 +355,22 @@ class TestPhaseTimings:
         net.sim_inject_drop(450, 960)
         push(net, 1)
         assert stats(net, 1)["drop_samples"] == 0
+
+    def test_the_internal_heap_low_during_the_tls_session_is_recorded_per_kind(self, net):
+        net.sim_heap(60000, 51000)
+        net.sim_script(120, 30, 250, 202, 0)
+        push(net, 1)
+        net.sim_heap(60000, 40000)
+        push(net, 1)
+        net.sim_heap(60000, 0)
+        push(net, 1)
+        assert (stats(net, 1)["heap_min"], stats(net, 0)["heap_min"]) == (9000, 0)
+
+    def test_twin_no_dip_records_the_baseline(self, net):
+        net.sim_heap(60000, 0)
+        net.sim_script(120, 30, 250, 202, 0)
+        push(net, 2)
+        assert stats(net, 2)["heap_min"] == 60000
 
     def test_a_failed_connect_is_all_connect_time(self, net):
         net.sim_script(3000, 0, 0, 202, 1)
@@ -337,21 +391,22 @@ class TestPhaseTimings:
     def test_status_reports_them(self, net):
         net.sim_script(120, 30, 250, 202, 0)
         push(net, 0)
-        buf = ctypes.create_string_buffer(840)
-        net.sim_status(buf, 840)
+        buf = ctypes.create_string_buffer(920)
+        net.sim_status(buf, 920)
         doc = json.loads(buf.value)
         assert (doc["task"], doc["stack_free"], doc["inline"], doc["wedged"]) == (True, 4321, 0, 0)
         assert doc["hb"] == {"n": 1, "fail": 0, "connect_ms": 120, "write_ms": 30,
                              "reply_ms": 250, "connect_max": 120, "write_max": 30,
-                             "reply_max": 250, "park_max": 400, "drop_samples": 0}
+                             "reply_max": 250, "park_max": 400, "drop_samples": 0,
+                             "heap_min": 60000}
         assert doc["spool"]["n"] == doc["clip"]["n"] == 0
 
-    def test_the_widest_status_fits_the_840_bytes_status_json_gives_it(self, net):
+    def test_the_widest_status_fits_the_920_bytes_status_json_gives_it(self, net):
         net.sim_script(1, 1, 1, 202, 0)
         push(net, 0)
         net.sim_stats_max()
-        buf = ctypes.create_string_buffer(840)
-        net.sim_status(buf, 840)
+        buf = ctypes.create_string_buffer(920)
+        net.sim_status(buf, 920)
         doc = json.loads(buf.value)
         assert doc["clip"]["drop_samples"] == 4294967295
 

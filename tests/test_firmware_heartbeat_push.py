@@ -446,7 +446,7 @@ def test_the_push_path_is_single_threaded_so_static_buffers_cannot_be_reentered(
     # one user at a time. The one ISR in the sketch (pps_isr) touches no push state.
     assert CODE.count("push_pump();") == 1
     assert CODE.count("xTaskCreate") == 1
-    assert "xTaskCreatePinnedToCore(net_task_main," in _fn("net_start")
+    assert "xTaskCreatePinnedToCoreWithCaps(net_task_main," in _fn("net_start")
     for caller in ("pps_isr",):
         isr = _fn(caller)
         assert "push_" not in isr

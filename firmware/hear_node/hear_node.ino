@@ -2567,7 +2567,7 @@ static void gps_pump(uint64_t *due) { if (i2s_up) stream_pump(due); }
 // buffer (the same reason they are safe inside HTTP handlers). So the job has the push statics,
 // spool_batch_body, spool_receipt_buf and clip_push_stage to itself, the card is never touched
 // from two tasks, and the semaphores order the job's writes before loop() reads them.
-// HEAP: one task stack (HEAR_NET_STACK_B, internal RAM, created once on the first push) and the
+// HEAP: one task stack (HEAR_NET_STACK_B, in PSRAM, created once on the first push) and the
 // same single WiFiClientSecure per exchange as before -- never two, because loop() is parked.
 // A job that never returns stops the watchdog feed after HEAR_NET_JOB_MAX_MS, so a wedged
 // transport still ends in the reboot an inline hang would have caused.
@@ -2579,6 +2579,7 @@ enum { NET_HB = 0, NET_SPOOL = 1, NET_CLIP = 2, NET_KINDS = 3 };
 struct NetStat {
   uint32_t n, fail, connect_ms, write_ms, reply_ms, connect_max, write_max, reply_max;
   uint32_t park_max, drop_samples;
+  uint32_t heap_min;   // lowest free INTERNAL heap seen while an exchange of this kind ran (0: none yet)
 };
 static NetStat net_stat[NET_KINDS];
 static TaskHandle_t net_task = NULL;
@@ -2605,17 +2606,36 @@ static void net_task_main(void *) {
   }
 }
 
+// ⚠️THE STACK IS IN PSRAM, NEVER INTERNAL RAM. Observed heap_min on the fleet is 3-9 KiB
+// (nyquist 3456, kasami 9132): a 12 KiB internal stack would not fit, and taking it anyway would
+// starve the TLS handshake it exists for. xTaskCreatePinnedToCoreWithCaps (ESP-IDF 5.x
+// idf_additions.h; core 3.3.x ships IDF 5.5 with CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) puts
+// only the stack there -- the TCB stays internal. The task never writes flash (no NVS, no OTA),
+// which is what a PSRAM stack must not do. No PSRAM, or the allocation fails: no task, and every
+// exchange runs inline exactly as before (push_net.inline counts them); tried once per boot.
+static bool net_start_failed = false;
 static bool net_start() {
   if (net_task) return true;
+  if (net_start_failed) return false;
   if (!net_go) net_go = xSemaphoreCreateBinary();
   if (!net_done) net_done = xSemaphoreCreateBinary();
-  if (!net_go || !net_done) return false;
-  return xTaskCreatePinnedToCore(net_task_main, "hear_net", HEAR_NET_STACK_B, NULL,
-                                 HEAR_NET_PRIO, &net_task, HEAR_NET_CORE) == pdPASS;
+  if (!net_go || !net_done || !psramFound() ||
+      xTaskCreatePinnedToCoreWithCaps(net_task_main, "hear_net", HEAR_NET_STACK_B, NULL,
+                                      HEAR_NET_PRIO, &net_task, HEAR_NET_CORE,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+    net_task = NULL;
+    net_start_failed = true;
+    logf("push  transport task not created (psram %s): exchanges run inline\n",
+         psramFound() ? "yes" : "no");
+    return false;
+  }
+  return true;
 }
 
-static void net_note(uint8_t kind, bool ok, uint32_t t0, uint32_t t_end, uint32_t drop0) {
+static void net_note(uint8_t kind, bool ok, uint32_t t0, uint32_t t_end, uint32_t drop0,
+                     uint32_t heap_low) {
   NetStat &st = net_stat[kind];
+  if (heap_low && (!st.heap_min || heap_low < st.heap_min)) st.heap_min = heap_low;
   st.n++;
   if (!ok) st.fail++;
   uint32_t c = net_mark_connect, w = net_mark_write;
@@ -2632,6 +2652,10 @@ static void net_note(uint8_t kind, bool ok, uint32_t t0, uint32_t t_end, uint32_
 // Runs one exchange on the transport task and keeps the microphone drained until it is done.
 static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
   uint32_t t0 = millis(), drop0 = drop_samples;
+  // The TLS session's record buffers and handshake state come from INTERNAL heap
+  // (CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC in the core's prebuilt sdkconfig): sampled every parked
+  // pass, this is where the fleet's heap_min is expected to be set, now measured per push kind.
+  uint32_t heap_low = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   net_mark_connect = net_mark_write = 0;
   bool ok;
   if (!net_start()) {            // no task (no heap for its stack): the old inline exchange
@@ -2649,11 +2673,13 @@ static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
       }
       if (fed) boot_wdt_service();
       if (i2s_up) stream_pump(&due);
+      uint32_t hf = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+      if (hf < heap_low) heap_low = hf;
       delay(1);
     }
     ok = net_job_ok;
   }
-  net_note(kind, ok, t0, millis(), drop0);
+  net_note(kind, ok, t0, millis(), drop0, heap_low);
   return ok;
 }
 
@@ -2670,12 +2696,13 @@ static void net_status_json(char *out, size_t cap) {
     n += snprintf(out + n, cap - n,
                   ",\"%s\":{\"n\":%lu,\"fail\":%lu,\"connect_ms\":%lu,\"write_ms\":%lu,"
                   "\"reply_ms\":%lu,\"connect_max\":%lu,\"write_max\":%lu,\"reply_max\":%lu,"
-                  "\"park_max\":%lu,\"drop_samples\":%lu}",
+                  "\"park_max\":%lu,\"drop_samples\":%lu,\"heap_min\":%lu}",
                   names[k], (unsigned long)st.n, (unsigned long)st.fail,
                   (unsigned long)st.connect_ms, (unsigned long)st.write_ms,
                   (unsigned long)st.reply_ms, (unsigned long)st.connect_max,
                   (unsigned long)st.write_max, (unsigned long)st.reply_max,
-                  (unsigned long)st.park_max, (unsigned long)st.drop_samples);
+                  (unsigned long)st.park_max, (unsigned long)st.drop_samples,
+                  (unsigned long)st.heap_min);
   }
   if (n > 0 && (size_t)n + 2 <= cap) { out[n] = '}'; out[n + 1] = 0; }
   else snprintf(out, cap, "null");
@@ -4841,8 +4868,9 @@ static double measured_fs() {
 // full: the request carried the admin token. Without it the measured position and the BSSID of
 // the joined access point are left out (pos null, bssid ""): fleet health tooling reads /status
 // without a token and needs neither.
+#define STATUS_JSON_MAX 10240u
 static String status_json(bool full) {
-  char net_json[840];
+  char net_json[920];
   net_status_json(net_json, sizeof net_json);
   char push_sha8[9];
   push_token_sha8(push_sha8);
@@ -4866,7 +4894,14 @@ static String status_json(bool full) {
   // unreachable node. tests/test_firmware_csv_schema.py recomputes the exact worst case from the
   // format string and the declared argument widths, including the appended mic diagnostics block,
   // so this stays a bound rather than a sample-derived guess.
-  static char b[10240];   // +push_net (840) took the worst case past 8192
+  // ⚠️IN PSRAM, NOT INTERNAL BSS. The fleet's internal heap_min is 3-9 KiB; push_net (920 B)
+  // took the worst case past the old 8192, and growing an internal static by 2 KiB would have
+  // come straight out of that margin. Allocated once; plain malloc (which prefers PSRAM for a
+  // block this size) only if the PSRAM-capable allocation fails.
+  static char *b = NULL;
+  if (!b) b = (char *)heap_caps_malloc(STATUS_JSON_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!b) b = (char *)malloc(STATUS_JSON_MAX);
+  if (!b) return String("{\"error\":\"no memory for /status\"}");
   // hell_m is height above the WGS84 ELLIPSOID and is the field a geodetic transform wants;
   // hmsl_m is the human-readable one and must not be fed to lat/lon/h -> ECEF.
   char pos_json[400];
@@ -4905,7 +4940,7 @@ static String status_json(bool full) {
 #else
   const char *psram_bus = "none";
 #endif
-  snprintf(b, sizeof b,
+  snprintf(b, STATUS_JSON_MAX,
     // fw is FIRST after the identity, because the question it answers -- is this node running
     // the same binary as its neighbours -- is asked of the whole fleet at once.
     // ⚠️wifi_configured means HAS CREDENTIALS, NOT A LINK STATE: false is a node that can only

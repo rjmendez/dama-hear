@@ -261,8 +261,11 @@ def test_status_json_cannot_truncate_into_invalid_json():
     worst = len(SPEC.sub("", fmt))
     for sp, arg in zip(specs, args):
         worst += _string_arg_width(src, arg) if sp == "%s" else widths.get(sp, 24)
-    m = re.search(r"static char b\[(\d+)\];", src)
+    m = re.search(r"#define STATUS_JSON_MAX (\d+)u", src)
     assert m, "the /status buffer moved"
+    # ...and the one snprintf that fills it is bounded by that same size
+    i = src.index("static String status_json(bool full) {")
+    assert src.index("snprintf(b, STATUS_JSON_MAX,", i) < src.index('"{\\"node\\":\\"%s\\"', i)
     assert int(m.group(1)) > worst, (
         "/status can emit %d bytes into a %s-byte buffer" % (worst, m.group(1)))
     # ⚠️and the bound is not academic: it is already past the 3072 this buffer used to be.
