@@ -8,7 +8,7 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '5a3b362'
+    dama-hear/commit: '18ce9c1'
     dama-hear/source-sha256: 'dd5e9a65f63315c9e084810a62e722ec3025bbc715222a25868c2f8129c59d72'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
