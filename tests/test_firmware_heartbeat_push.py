@@ -231,7 +231,7 @@ def test_detection_batch_event_is_a_hint_not_the_csv_body(hb):
 
 
 def test_transport_makes_a_single_short_connect_and_reads_the_status_line():
-    body = _fn("push_post_json")
+    body = _fn("push_post_json_now")
     assert "HTTPClient" not in CODE
     assert "client.connect(push_host, HEAR_PUSH_PORT, HEAR_PUSH_CONNECT_TIMEOUT_MS)" in body
     assert "push_token_runtime()" in body
@@ -245,7 +245,7 @@ def test_transport_makes_a_single_short_connect_and_reads_the_status_line():
 
 
 def test_transport_treats_a_written_request_as_pending_until_the_status_line_says_otherwise():
-    body = _fn("push_post_json")
+    body = _fn("push_post_json_now")
     # The old bug: *code_out = 204 was set unconditionally once client.write() returned, so a
     # 401 from an auth-enabled receiver was invisible to the firmware. Only the parsed status
     # line may decide the return value now.
@@ -303,7 +303,7 @@ def test_the_receiver_manifest_still_exposes_its_own_port_for_a_lan_only_build()
 
 
 def test_push_post_json_uses_tls_and_wraps_the_batch_envelope_for_the_ingest_api():
-    body = _fn("push_post_json")
+    body = _fn("push_post_json_now")
     assert "push_host_runtime()" in body
     assert "push_token_runtime()" in body
     assert "WiFiClientSecure client;" in body
@@ -344,7 +344,7 @@ def test_the_push_buffers_are_derived_from_what_they_hold_not_from_magic_numbers
     # carries that are ONE number, spelled once. A literal here is the defect this stops.
     assert CODE.count("static char body[HEAR_PUSH_BODY_MAX];") == 2
     assert not re.search(r"char (body|wrapped|req)\[\d+\];", CODE)
-    assert "static char req[HEAR_PUSH_REQ_MAX];" in _fn("push_post_json")
+    assert "static char req[HEAR_PUSH_REQ_MAX];" in _fn("push_post_json_now")
 
 
 def test_status_exposes_push_authentication_state_without_secret_values():
@@ -355,7 +355,7 @@ def test_status_exposes_push_authentication_state_without_secret_values():
 
 
 def test_the_firmware_static_asserts_the_envelope_can_hold_a_full_size_body():
-    body = _fn("push_post_json")
+    body = _fn("push_post_json_now")
     assert "static_assert(sizeof wrapped >= HEAR_PUSH_BODY_MAX +" in body
     assert "static_assert(sizeof req > HEAR_PUSH_WRAPPED_MAX," in body
 
@@ -392,7 +392,7 @@ def test_the_envelope_buffer_bounds_the_worst_case_the_encoders_can_emit_with_ma
 
 
 def test_truncation_still_fails_the_push_instead_of_sending_half_a_message():
-    body = _fn("push_post_json")
+    body = _fn("push_post_json_now")
     assert "if (wn <= 0 || wn >= (int)sizeof wrapped) {" in body
     assert "*code_out = -8;" in body
     assert "if (n <= 0 || n >= (int)sizeof req) {" in body
@@ -408,8 +408,8 @@ def test_truncation_still_fails_the_push_instead_of_sending_half_a_message():
 # checkable is the storage class itself, plus the single-threadedness that makes it safe.
 
 PUSH_BUFFERS = (
-    ("push_post_json", "wrapped", "HEAR_PUSH_WRAPPED_MAX"),
-    ("push_post_json", "req", "HEAR_PUSH_REQ_MAX"),
+    ("push_post_json_now", "wrapped", "HEAR_PUSH_WRAPPED_MAX"),
+    ("push_post_json_now", "req", "HEAR_PUSH_REQ_MAX"),
     ("push_send_heartbeat", "body", "HEAR_PUSH_BODY_MAX"),
     ("push_send_event", "body", "HEAR_PUSH_BODY_MAX"),
 )
@@ -440,10 +440,13 @@ def test_the_push_frame_no_longer_carries_the_overflowing_buffer_total():
 
 def test_the_push_path_is_single_threaded_so_static_buffers_cannot_be_reentered():
     # `static` is only safe because nothing else can be inside this call chain at the same time.
-    # push_pump() is called from loop() and nowhere else; no xTaskCreate anywhere in the sketch
-    # puts a second task on it; and the one ISR in the sketch (pps_isr) touches no push state.
+    # push_pump() is called from loop() and nowhere else. The exchange itself runs on the push
+    # transport task, and the sketch creates exactly that one task: loop() is parked in net_run()
+    # while it runs (tests/test_firmware_push_transport.py drives that), so the statics still have
+    # one user at a time. The one ISR in the sketch (pps_isr) touches no push state.
     assert CODE.count("push_pump();") == 1
-    assert "xTaskCreate" not in CODE
+    assert CODE.count("xTaskCreate") == 1
+    assert "xTaskCreatePinnedToCoreWithCaps(net_task_main," in _fn("net_start")
     for caller in ("pps_isr",):
         isr = _fn(caller)
         assert "push_" not in isr

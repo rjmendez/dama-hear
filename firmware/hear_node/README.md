@@ -180,6 +180,14 @@ it. Everything below is fetchable over the same link with `/sd?file=/dets.csv&ta
 pump with records still on the card. `acked_seq`, `next_seq`, `oldest_seq` and `segments` sit
 beside it, so `next_seq - 1 - acked_seq` is checkable against `backlog` from outside the node.
 
+Every push exchange (heartbeat/event, spool batch, clip request) runs on its own FreeRTOS task
+(`hear_net`, core 0, 12 KiB stack in PSRAM; no PSRAM means no task and inline exchanges) while `loop()` keeps draining the microphone. Before this,
+connect + TLS handshake + write blocked the audio core and every node lost 0.25-0.5 s of audio per
+10 s heartbeat. `/status push_net` reports, per kind (`hb`, `spool`, `clip`), the last and worst
+`connect_ms` / `write_ms` / `reply_ms`, the longest exchange (`park_max`) and `drop_samples` lost
+while exchanges ran, plus the task's spare stack (`stack_free`), exchanges run inline because the
+task could not be created (`inline`), and exchanges that outlived the 60 s limit (`wedged`).
+
 ⚠️**Three headers changed in this build**, so the first boot after flashing rolls `dets.csv`,
 `health.csv` and `scene.csv` aside to their `-prev.csv` names. `csv_open` does `SD.remove(prev)`
 *first*, so an existing `-prev.csv` is destroyed rather than chained. **Pull the card's files before

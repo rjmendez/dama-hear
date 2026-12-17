@@ -77,8 +77,8 @@ FUNCS = [_fn(CODE, s) for s in (
     "static void spool_pump(")]
 # The real spool_post_batch, under another name: spool_pump() above is driven against a recording
 # stand-in, and this one against a scripted socket.
-REAL_POST = _fn(CODE, "static bool push_wait_response(") + "\n\n" + _fn(CODE, "static bool spool_post_batch(").replace(
-    "static bool spool_post_batch(", "static bool real_spool_post_batch(", 1)
+REAL_POST = _fn(CODE, "static bool push_wait_response(") + "\n\n" + _fn(CODE, "static bool spool_post_batch_now(").replace(
+    "static bool spool_post_batch_now(", "static bool real_spool_post_batch(", 1)
 DEFINES = "".join("#define %s %s\n" % (n, _define(CODE, n)) for n in (
     "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RESPONSE_WAIT_MS",
     "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
@@ -112,6 +112,11 @@ static void boot_wdt_service(void) { sim_last_feed_us = sim_us; }
 // The audio pump as push_wait_response() sees it: each call drains the I2S DMA. The longest
 // stretch without one is what the DMA has to hold.
 static bool i2s_up = true;
+// The exchange runs on the push transport task on the node (net_run); here it runs on the test's
+// thread, which plays loop() unless sim_on_net_task says it is that task.
+static bool sim_on_net_task = false;
+static bool net_on_task(void) { return sim_on_net_task; }
+static void net_mark(int) {}
 static uint64_t sim_last_pump_us, sim_max_pump_gap_us;
 static uint64_t stream_start(void) { return sim_us; }
 static void stream_pump(uint64_t *due) {
@@ -357,6 +362,8 @@ int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
 uint32_t sim_post_took_ms(void) { return millis(); }
 uint32_t sim_post_max_pump_gap_us(void) { return (uint32_t)sim_max_pump_gap_us; }
 void sim_set_i2s_up(int up) { i2s_up = up != 0; }
+void sim_set_on_net_task(int on) { sim_on_net_task = on != 0; }
+uint64_t sim_last_feed_ms(void) { return sim_last_feed_us / 1000ULL; }
 uint32_t sim_post_max_gap_ms(void) { return (uint32_t)(sim_max_gap_us / 1000ULL); }
 int sim_post_panicked(void) { return sim_panic; }
 int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
@@ -755,6 +762,22 @@ def test_twin_before_i2s_is_up_the_wait_does_not_touch_the_pump(sim):
         assert sim.sim_post_max_pump_gap_us() == 0
     finally:
         sim.sim_set_i2s_up(1)
+
+
+def test_on_the_transport_task_the_wait_leaves_pumping_and_feeding_to_loop(sim):
+    # net_run() pumps and feeds from loop() while the exchange runs on its own task; the same
+    # code pumping there too would drain the I2S from two tasks at once.
+    sim.sim_set_on_net_task(1)
+    try:
+        assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+        assert sim.sim_post_max_pump_gap_us() == sim.sim_post_took_ms() * 1000
+    finally:
+        sim.sim_set_on_net_task(0)
+
+
+def test_twin_on_loop_the_wait_pumps(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_max_pump_gap_us() <= 2000
 
 
 def test_a_peer_that_closes_without_answering_is_not_waited_for(sim):
