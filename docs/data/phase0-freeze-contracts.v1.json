@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "370d046ad04093feb3d6fd4f4ad9f4a7a6a38edc01e62d3c1070801c11597018",
+  "baseline_hash": "5bfd13d32fd47216fec3c44ac4ba17fb74c706d055e51276d09903589b66a66d",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "8a759953a7e2515d2c5e5563147aaacdca8604df3f797e405ae19a77f4daac6b",
+    "section_hash": "64b533cea061c2e2a22807702a7497d58a9528e00e2edece98743892ee9d783a",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "2dc1dcd816f1e7d3860a2a2618c5eca29ae25c1b89789a577316494584208674",
-        "size_bytes": 58851
+        "sha256": "19d71d15079f080d16866ae770471c6fa3133425e7cc84ee07bdb4f65f0fa2ba",
+        "size_bytes": 61304
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,13 +323,13 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "13c40a468e44d542c9e2248f9e706a7789a798540e0db3ac3d21bbcc7d037cd5",
-        "size_bytes": 393905
+        "sha256": "179e9031be7529e408a358f5bbba4e22e5c8c17da710e1755f45c7b1fdee4c7a",
+        "size_bytes": 403470
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
-        "sha256": "afc76e125418a3e24fca56b1796be88989279feba79d4026c11137d5ec297259",
-        "size_bytes": 7623
+        "sha256": "ad2692948ee3660d82a1ba87e1b9fdee79aadf2e1854806a90f02704ecd61b45",
+        "size_bytes": 10954
       },
       {
         "path": "firmware/hear_node/mel_impulse.h",
@@ -480,8 +480,8 @@
       },
       {
         "path": "deploy/k8s/hear-drain.yaml",
-        "sha256": "36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54",
-        "size_bytes": 19586
+        "sha256": "b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4",
+        "size_bytes": 20033
       },
       {
         "path": "deploy/k8s/hear-embed.yaml",
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "7ad9471f79a23850b7ac911d5c41e4f64d91b287924302098be9018f8c097b8f"
+    "section_hash": "470e82b26427e7e7a3dc4670baec3ed737efc2b2377db95d2a6de97033b93937"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
