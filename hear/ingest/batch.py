@@ -100,8 +100,10 @@ BATCH_FIELDS: Tuple[Field, ...] = (
      "properties": (
          {"name": "boot_id", "kind": "str", "required": False,
           "doc": "Producer boot identity; a change means batch sequences are not comparable."},
-         {"name": "boot_epoch_us", "kind": "int", "required": False,
-          "doc": "Producer boot epoch in microseconds UTC."},
+         {"name": "boot_epoch_us", "kind": "int_or_null", "required": False,
+          "doc": "Producer boot epoch in microseconds UTC. null means the producer has no UTC "
+                 "yet (hear_node sends null before its first GPS/NTP fix); it carries the same "
+                 "information as an absent field and never refuses the frame."},
          {"name": "batch_sequence", "kind": "int", "required": False, "minimum": 0,
           "doc": "Monotonic per-boot batch counter. Gap detection evidence only."},
          {"name": "spool_backlog", "kind": "int", "required": False, "minimum": 0,

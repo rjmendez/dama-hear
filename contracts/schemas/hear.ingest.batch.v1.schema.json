@@ -52,8 +52,11 @@
           "description": "Producer boot identity; a change means batch sequences are not comparable."
         },
         "boot_epoch_us": {
-          "type": "integer",
-          "description": "Producer boot epoch in microseconds UTC."
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Producer boot epoch in microseconds UTC. null means the producer has no UTC yet (hear_node sends null before its first GPS/NTP fix); it carries the same information as an absent field and never refuses the frame."
         },
         "batch_sequence": {
           "type": "integer",
