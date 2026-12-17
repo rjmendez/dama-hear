@@ -76,7 +76,8 @@ def test_wifi_joins_from_the_loaded_record_not_the_compiled_arrays():
 def test_status_says_where_the_credentials_came_from():
     assert re.search(r'\\"prov\\":\{\\"src\\":\\"%s\\",\\"nets\\":%d,\\"nvs\\":%s,'
                      r'\\"loaded\\":%s\}', _code())
-    assert '\\"auth\\":{\\"push\\":{\\"configured\\":%s,\\"src\\":\\"%s\\",\\"last_code\\":%d,' in _code()
+    assert ('\\"auth\\":{\\"push\\":{\\"configured\\":%s,\\"src\\":\\"%s\\",'
+            '\\"sha256_8\\":\\"%s\\",\\"last_code\\":%d,') in _code()
     assert '\\"admin\\":{\\"configured\\":%s,\\"src\\":\\"%s\\",\\"ota_recovery_open\\":%s}}' in _code()
 
 

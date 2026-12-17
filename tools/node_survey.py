@@ -93,6 +93,8 @@ import argparse
 import csv
 import io
 import json
+import re
+import os
 import math
 import statistics as st
 import sys
@@ -115,9 +117,20 @@ OPTIMISM_FLAG = 2.0
 PMTK_LIVE_FIXES = {1, 2, 3, 4, 5}
 
 
-def fetch(node: str, timeout: float = 300.0) -> str:
+def survey_request(node: str, env: Optional[Dict[str, str]] = None) -> urllib.request.Request:
+    """GET /sd?file=/health.csv with the node's admin token in the X-Hear-Auth header (the node
+    refuses /sd without it since 2026-12-16; the token never goes in the URL). The token is
+    $HEAR_ADMIN_TOKEN_<NODE> for a bare node name, else $HEAR_ADMIN_TOKEN."""
+    env = os.environ if env is None else env
     url = node if node.startswith("http") else "http://%s.local/sd?file=/health.csv" % node
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    per_node = "" if node.startswith("http") else env.get(
+        "HEAR_ADMIN_TOKEN_" + re.sub(r"[^A-Za-z0-9]", "_", node).upper(), "")
+    tok = (per_node or env.get("HEAR_ADMIN_TOKEN") or "").strip()
+    return urllib.request.Request(url, headers={"X-Hear-Auth": tok} if tok else {})
+
+
+def fetch(node: str, timeout: float = 300.0) -> str:
+    with urllib.request.urlopen(survey_request(node), timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 

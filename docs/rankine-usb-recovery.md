@@ -155,10 +155,10 @@ numbers in §0.1.
 IP=172.16.100.50
 curl -s "http://$IP/status"                  -o rankine-status-pre.json
 curl -s "http://$IP/ota"                     -o rankine-ota-pre.json
-curl -s "http://$IP/ls"                      -o rankine-ls-pre.json
-curl -s "http://$IP/audio"                   -o rankine-audio-pre.json     # bare: "what is retrievable?"
-curl -s "http://$IP/log"    | tail -n 400    >  rankine-log-pre.txt
-curl -s "http://$IP/detections"              -o rankine-detections-pre.json
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://$IP/ls"                      -o rankine-ls-pre.json
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://$IP/audio"                   -o rankine-audio-pre.json     # bare: "what is retrievable?"
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://$IP/log"    | tail -n 400    >  rankine-log-pre.txt
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://$IP/detections"              -o rankine-detections-pre.json
 ```
 
 Record from them, explicitly, because each is a later comparison:
@@ -433,9 +433,9 @@ and is the acquisition rate. **Read the RIFF header, not the JSON field, not the
 
 ```sh
 IP=172.16.100.50
-curl -s "http://$IP/audio" -o audio-window.json          # ring, span_s, addressable, from/to utc
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://$IP/audio" -o audio-window.json          # ring, span_s, addressable, from/to utc
 FROM=$(python3 -c "import json;d=json.load(open('audio-window.json'));print(d['from_utc_us']+3000000)")
-curl -sD audio-headers.txt "http://$IP/audio?from=$FROM&dur=10" -o rankine-post.wav
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -sD audio-headers.txt "http://$IP/audio?from=$FROM&dur=10" -o rankine-post.wav
 python3 -c "import wave;w=wave.open('rankine-post.wav');print(w.getframerate(),w.getnchannels(),w.getnframes())"
 ```
 

@@ -946,16 +946,16 @@ k3s host. Nothing was applied, flashed, or POSTed.
       raw span/(cap_samples/FS_NOMINAL) = 1.09148 / 1.11629 / 1.00224
       acq drop_s 47 / 42 / 24, drop_samples 453760 / 386816 / 89088
 
-    curl -s http://172.16.100.105/audio
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.105/audio
       span_s 240.0, cap_samples 3840000, addressable_samples 3584000, max_dur_s 30
       from/to = 245.958 s over 224.0 s addressable = 1.0980
 
-    curl -s http://172.16.100.{105,116,50}/ls
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.{105,116,50}/ls
       nyquist scene.csv 20751993 B (frozen), scene-20260909.csv 2003040 B (growing)
       mach    scene.csv 20270034 B (frozen), scene-20260909.csv 2220166 B (growing)
       rankine NO scene.csv,                  scene-20260909.csv 1605608 B (growing)
 
-    curl -s http://172.16.100.{105,116,50}/detections   ->  2 / 2 / 2
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.{105,116,50}/detections   ->  2 / 2 / 2
 
     kubectl logs -n dama hear-drain-29815500-bnhcn
       nyquist/mach/rankine all "ok +0 sketch, +0 scene"; 8467 -> 8466 dup; rankine "scene.csv absent"
