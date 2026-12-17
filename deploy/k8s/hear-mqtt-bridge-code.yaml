@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-mqtt-bridge-code.yaml
-# apply-mode server: 397608 B serialised; 397873 B of annotations against a 262144 B cap.
+# apply-mode server: 397834 B serialised; 398099 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-mqtt-bridge
   annotations:
-    dama-hear/commit: '18ce9c1'
-    dama-hear/source-sha256: '1a0167a9a40799695ec98013a08d107c2877073485332f87d57b5bb68f2eb18c'
+    dama-hear/commit: '2cd75c2'
+    dama-hear/source-sha256: '244d4d77f0b57d2b2060a0fa2aed0daea4e49fb48036da0e64eb43b2e8a7b1f3'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '397608'
+    dama-hear/serialised-bytes: '397834'
 data:
   hear__init__.py: |
     
@@ -1501,8 +1501,10 @@ data:
          "properties": (
              {"name": "boot_id", "kind": "str", "required": False,
               "doc": "Producer boot identity; a change means batch sequences are not comparable."},
-             {"name": "boot_epoch_us", "kind": "int", "required": False,
-              "doc": "Producer boot epoch in microseconds UTC."},
+             {"name": "boot_epoch_us", "kind": "int_or_null", "required": False,
+              "doc": "Producer boot epoch in microseconds UTC. null means the producer has no UTC "
+                     "yet (hear_node sends null before its first GPS/NTP fix); it carries the same "
+                     "information as an absent field and never refuses the frame."},
              {"name": "batch_sequence", "kind": "int", "required": False, "minimum": 0,
               "doc": "Monotonic per-boot batch counter. Gap detection evidence only."},
              {"name": "spool_backlog", "kind": "int", "required": False, "minimum": 0,

@@ -14,14 +14,14 @@ python3 tools/freeze_contracts.py --check
 
 | section | sha256 |
 | --- | --- |
-| baseline | c6a1485a3db9da0d804abb171a3c65ab400610172c5416287537a8da510d44ba |
+| baseline | 52403a5ee60adf761ecc99cd6286a77e99dc2ee4d4e8e0d3e86e1d5c11a288b6 |
 | wire_profiles | 4ea3d122ddf5d4f736624acd394fec2a82a8cec8550fc63c36f1af1e6502bbba |
 | firmware_build_metadata | 8ee5e22ec7f3d7563316eb4efd39e183d5a285975ee4d7cf2e881b476d222909 |
 | schemas | 093cdafddb09365291f71e7fc02ca1a9018253a9e5e9a3af0a8781ff7ada3eb9 |
-| published_contracts | a87c434d400f4f31ec4cc252761fff18ee14355a8170cf80133ef72315c082f3 |
+| published_contracts | b5440e896cf8eeccea332da516713693cd3b4bfe097dbe005583175521816009 |
 | mqtt_topics | 800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8 |
 | redis_keys | d7ca4d6fb110a1d3587adf6357413412444957728ae13cefe047279c85729a03 |
-| kubernetes_and_pvc_layout | 470e82b26427e7e7a3dc4670baec3ed737efc2b2377db95d2a6de97033b93937 |
+| kubernetes_and_pvc_layout | 1064182fcaa3fd1b7efa7bac979b8574640e2b3a711673b9e7b5265be6ac18d8 |
 | corpus_fixture_metadata | 52ddc9da76e76e5b920512c82bb9529b9075fea44faa6ce526d9347b35550af0 |
 
 ## Compatibility
@@ -128,7 +128,7 @@ Generated artifacts are written by their tools/gen_*.py generator and ruled on b
 | contract | schema sha256 | manifest sha256 | fixtures | contract hash |
 | --- | --- | --- | --- | --- |
 | hear.ingest.batch.receipt.v1 | bdd922f393b7a2f988b37f196cf24bc24b40897ae9b3407060aa218d88f0245e | (none) | 0 | 91506c3ca6951a12372f0cddda7732a3987ea6aa548bd85fc6b488975e6cf3f2 |
-| hear.ingest.batch.v1 | 8e1fb2df5e6c0f5a0f386bcdbadcfd0047dc4d8db783e9d698d63c45d5c3032a | 4eb98291717282d709bec5ad92df926d7a2afabef6b37746fa3400a73c1b061d | 20 | 3d8ffd668a6ee4f07c5c5185e2533e83eec97bd5fd3ab0db85f6d95326c5ec59 |
+| hear.ingest.batch.v1 | b40784cbf392fb5c6c56bb43e4ff46b65e0187b11d2dde56cfa5d5632efb9eb8 | 4eb98291717282d709bec5ad92df926d7a2afabef6b37746fa3400a73c1b061d | 20 | 56cedb3fbdb129d927b4286779dea8a74f8e48c72fdb63d66759fa7cff690b3b |
 | hear.ingest.v1 | 604bb162690d127973f15738a5e7a33332b75b345c9d40e4f67646289afd1d70 | 911548909a45dae8c27d41bbcb7fc018b78d3160eeedd529df4606966a5ddbc1 | 10 | 149a18a91bc3652d378f85cbaa5ecd4d65a9afb802144a66886fbbf85be18e51 |
 
 ### Declared fixture outcomes
@@ -198,7 +198,7 @@ Generated artifacts are written by their tools/gen_*.py generator and ruled on b
 | contracts/fixtures/hear.ingest.v1/unsupported-future-major.json | 862 | 5ea74e18ec0396e5516c7f4b30ee98ef028c29cf3e69e74b5fdf08c3a6bd4afd |
 | contracts/fixtures/hear.ingest.v1/valid-node-detection.json | 862 | 3a43b833cd2ac44caebde0a151858527302b6b56308b6f710ba77681ae24dde2 |
 | contracts/schemas/hear.ingest.batch.receipt.v1.schema.json | 5839 | bdd922f393b7a2f988b37f196cf24bc24b40897ae9b3407060aa218d88f0245e |
-| contracts/schemas/hear.ingest.batch.v1.schema.json | 4145 | 8e1fb2df5e6c0f5a0f386bcdbadcfd0047dc4d8db783e9d698d63c45d5c3032a |
+| contracts/schemas/hear.ingest.batch.v1.schema.json | 4363 | b40784cbf392fb5c6c56bb43e4ff46b65e0187b11d2dde56cfa5d5632efb9eb8 |
 | contracts/schemas/hear.ingest.v1.schema.json | 5543 | 604bb162690d127973f15738a5e7a33332b75b345c9d40e4f67646289afd1d70 |
 
 ## MQTT topics
@@ -229,8 +229,8 @@ Manifest hashes:
 | deploy/k8s/hear-birdnet.yaml | 7474 | 9a4265e78c5c03e10a563b1a178582492e3f0aeef0c47f630f56fe23c06c6aa5 |
 | deploy/k8s/hear-drain.yaml | 20033 | b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4 |
 | deploy/k8s/hear-embed.yaml | 9190 | 1f3e86e8d5d1f57f4bc5d8d4ca6adb958671f5a65c7db7b21e47225916d465ad |
-| deploy/k8s/hear-heartbeat.yaml | 7399 | 97daa23f40e75c5cbf96adc1d609a459e0780483a6572e9636c6d528ed1aeb7f |
-| deploy/k8s/hear-mqtt-bridge.yaml | 6546 | 7b20766a7795882586a20ded72181063044d8c37948b41ac70c073dfa8bd3b1b |
+| deploy/k8s/hear-heartbeat.yaml | 7399 | 9b139f4db7b644ce05f5a4a0477e1d300946342f1859cb2a59b13c429e64c48b |
+| deploy/k8s/hear-mqtt-bridge.yaml | 6546 | be0e55b1c9943d2f0d7dfcf3116003a7a0fd187a65233bc83fdd44ec130a6ae7 |
 | deploy/k8s/hear-pool-backup.yaml | 15918 | 269a57100ca6078c5b5321cf2d13780fb70d46b440c2b2ecd3db940cb45efb26 |
 | deploy/k8s/hear-score.yaml | 11126 | 03c0713d22b23d3f06177c79ca6d612925768c98d566f012fc01d209de5dcf0d |
 | deploy/k8s/hear-tag.yaml | 15625 | 367ed67528bb15a5dd652bf924db0af409a8f65c1b00128c0a3b14e990be1890 |
