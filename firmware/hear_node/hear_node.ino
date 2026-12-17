@@ -1922,17 +1922,21 @@ static bool ota_authorized = false;   // set once per upload attempt, at UPLOAD_
 // armed only around the calls that touch hardware and can block, because the WiFi join above
 // deliberately spends up to 12 s and must not be killed for it.
 static bool boot_wdt_live = false;
+static TaskHandle_t boot_wdt_owner = NULL;   // the task that armed it: loop()'s (see net_run)
 static void boot_wdt_arm(uint32_t ms) {
   esp_task_wdt_config_t c = { .timeout_ms = ms, .idle_core_mask = 0, .trigger_panic = true };
   // Arduino may already have initialised the TWDT; reconfigure then, init if not.
   if (esp_task_wdt_reconfigure(&c) != ESP_OK) esp_task_wdt_init(&c);
   esp_task_wdt_add(NULL);
   esp_task_wdt_reset();
+  boot_wdt_owner = xTaskGetCurrentTaskHandle();
   boot_wdt_live = true;
 }
 static void boot_wdt_disarm() { boot_wdt_live = false; esp_task_wdt_delete(NULL); }
+// Only the subscribed task may reset the TWDT: the push transport task (net_run) runs the same
+// exchange code, and esp_task_wdt_reset() from an unsubscribed task is an error, not a feed.
 static void boot_wdt_kick() {
-  if (boot_wdt_live) esp_task_wdt_reset();
+  if (boot_wdt_live && xTaskGetCurrentTaskHandle() == boot_wdt_owner) esp_task_wdt_reset();
 }
 static void boot_wdt_service() {
   boot_wdt_kick();
@@ -2544,6 +2548,140 @@ static void stream_pump(uint64_t *due) {
 // bring-up -- a plain wait.
 static void gps_pump(uint64_t *due) { if (i2s_up) stream_pump(due); }
 
+// ---------------------------------------------------------------- push transport, off the audio path
+// ⚠️EVERY PUSH USED TO COST AUDIO. push_post_json(), spool_post_batch() and clip_push_http() each
+// stand up a WiFiClientSecure in loop(): DNS + TCP + the mbedTLS handshake + the write run as
+// blocking calls on the core that drains the microphone, and the I2S DMA holds 30 ms. Measured
+// 2026-12-16 on every node: 0.25-0.5 s lost per 10 s heartbeat (4-6 % of audio), loop_max
+// 470-620 ms. #308 pumped audio only inside the reply wait.
+//
+// The exchange now runs on its own FreeRTOS task, pinned to core 0 (Wi-Fi's core; loop() and the
+// audio are on core 1), while loop() parks in net_run() doing exactly what push_wait_response()
+// did: stream_pump() and the watchdog every 1 ms pass, nothing else. Chosen over keeping one TLS
+// connection open and pumping between steps because the handshake is ONE blocking call that no
+// pump can interleave with, and every reconnect -- receiver restarts, Wi-Fi roams, idle timeouts
+// at the edge -- would still pay it on the audio core.
+//
+// THREAD SAFETY IS BY PARKING, NOT LOCKS. While a job runs, loop() executes nothing but
+// audio_pump()/sketch_pump(), which touch neither the network, the card, nor any push/spool/clip
+// buffer (the same reason they are safe inside HTTP handlers). So the job has the push statics,
+// spool_batch_body, spool_receipt_buf and clip_push_stage to itself, the card is never touched
+// from two tasks, and the semaphores order the job's writes before loop() reads them.
+// HEAP: one task stack (HEAR_NET_STACK_B, internal RAM, created once on the first push) and the
+// same single WiFiClientSecure per exchange as before -- never two, because loop() is parked.
+// A job that never returns stops the watchdog feed after HEAR_NET_JOB_MAX_MS, so a wedged
+// transport still ends in the reboot an inline hang would have caused.
+#define HEAR_NET_STACK_B     12288u
+#define HEAR_NET_CORE        0
+#define HEAR_NET_PRIO        1
+#define HEAR_NET_JOB_MAX_MS  60000u
+enum { NET_HB = 0, NET_SPOOL = 1, NET_CLIP = 2, NET_KINDS = 3 };
+struct NetStat {
+  uint32_t n, fail, connect_ms, write_ms, reply_ms, connect_max, write_max, reply_max;
+  uint32_t park_max, drop_samples;
+};
+static NetStat net_stat[NET_KINDS];
+static TaskHandle_t net_task = NULL;
+static SemaphoreHandle_t net_go = NULL, net_done = NULL;
+static bool (*net_job)(void *) = NULL;
+static void *net_job_arg = NULL;
+static volatile bool net_job_ok = false;
+static volatile uint32_t net_mark_connect = 0, net_mark_write = 0;
+static uint32_t net_inline_jobs = 0, net_wedged = 0;
+
+static bool net_on_task() { return net_task && xTaskGetCurrentTaskHandle() == net_task; }
+// Called by the exchange code right after connect() succeeds / the request is written.
+static void net_mark(int phase) {
+  uint32_t t = millis();
+  if (!t) t = 1;
+  if (phase == 0) net_mark_connect = t; else net_mark_write = t;
+}
+
+static void net_task_main(void *) {
+  for (;;) {
+    if (xSemaphoreTake(net_go, portMAX_DELAY) != pdTRUE) continue;
+    net_job_ok = net_job(net_job_arg);
+    xSemaphoreGive(net_done);
+  }
+}
+
+static bool net_start() {
+  if (net_task) return true;
+  if (!net_go) net_go = xSemaphoreCreateBinary();
+  if (!net_done) net_done = xSemaphoreCreateBinary();
+  if (!net_go || !net_done) return false;
+  return xTaskCreatePinnedToCore(net_task_main, "hear_net", HEAR_NET_STACK_B, NULL,
+                                 HEAR_NET_PRIO, &net_task, HEAR_NET_CORE) == pdPASS;
+}
+
+static void net_note(uint8_t kind, bool ok, uint32_t t0, uint32_t t_end, uint32_t drop0) {
+  NetStat &st = net_stat[kind];
+  st.n++;
+  if (!ok) st.fail++;
+  uint32_t c = net_mark_connect, w = net_mark_write;
+  st.connect_ms = (c ? c : t_end) - t0;
+  st.write_ms = c && w ? w - c : 0;
+  st.reply_ms = w ? t_end - w : 0;
+  if (st.connect_ms > st.connect_max) st.connect_max = st.connect_ms;
+  if (st.write_ms > st.write_max) st.write_max = st.write_ms;
+  if (st.reply_ms > st.reply_max) st.reply_max = st.reply_ms;
+  if (t_end - t0 > st.park_max) st.park_max = t_end - t0;
+  st.drop_samples += drop_samples - drop0;
+}
+
+// Runs one exchange on the transport task and keeps the microphone drained until it is done.
+static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
+  uint32_t t0 = millis(), drop0 = drop_samples;
+  net_mark_connect = net_mark_write = 0;
+  bool ok;
+  if (!net_start()) {            // no task (no heap for its stack): the old inline exchange
+    net_inline_jobs++;
+    ok = fn(arg);
+  } else {
+    net_job = fn; net_job_arg = arg;
+    xSemaphoreGive(net_go);
+    uint64_t due = stream_start();
+    bool fed = true;
+    while (xSemaphoreTake(net_done, 0) != pdTRUE) {
+      if (fed && (uint32_t)(millis() - t0) >= HEAR_NET_JOB_MAX_MS) {
+        fed = false; net_wedged++;
+        logf("push  transport wedged %lu ms: watchdog feed stopped\n", (unsigned long)(millis() - t0));
+      }
+      if (fed) boot_wdt_service();
+      if (i2s_up) stream_pump(&due);
+      delay(1);
+    }
+    ok = net_job_ok;
+  }
+  net_note(kind, ok, t0, millis(), drop0);
+  return ok;
+}
+
+// /status "push_net": the per-kind phase timings of the last exchange (and their maxima), audio
+// samples dropped while exchanges ran, and the task's spare stack.
+static void net_status_json(char *out, size_t cap) {
+  static const char *const names[NET_KINDS] = {"hb", "spool", "clip"};
+  int n = snprintf(out, cap, "{\"task\":%s,\"stack_free\":%u,\"inline\":%lu,\"wedged\":%lu",
+                   net_task ? "true" : "false",
+                   net_task ? (unsigned)uxTaskGetStackHighWaterMark(net_task) : 0u,
+                   (unsigned long)net_inline_jobs, (unsigned long)net_wedged);
+  for (int k = 0; k < NET_KINDS && n > 0 && (size_t)n < cap; k++) {
+    const NetStat &st = net_stat[k];
+    n += snprintf(out + n, cap - n,
+                  ",\"%s\":{\"n\":%lu,\"fail\":%lu,\"connect_ms\":%lu,\"write_ms\":%lu,"
+                  "\"reply_ms\":%lu,\"connect_max\":%lu,\"write_max\":%lu,\"reply_max\":%lu,"
+                  "\"park_max\":%lu,\"drop_samples\":%lu}",
+                  names[k], (unsigned long)st.n, (unsigned long)st.fail,
+                  (unsigned long)st.connect_ms, (unsigned long)st.write_ms,
+                  (unsigned long)st.reply_ms, (unsigned long)st.connect_max,
+                  (unsigned long)st.write_max, (unsigned long)st.reply_max,
+                  (unsigned long)st.park_max, (unsigned long)st.drop_samples);
+  }
+  if (n > 0 && (size_t)n + 2 <= cap) { out[n] = '}'; out[n + 1] = 0; }
+  else snprintf(out, cap, "null");
+}
+// ---------------------------------------------------------------- end push transport
+
 static void gps_wait_ms(uint32_t ms) {
   // ⚠️ALSO SERVICES THE BOOT WATCHDOG. gps_wait_ms() is called both at boot (gps_listen's
   // settle delay, gps_bringup's post-configure delay) and at runtime from the /gpspins handler --
@@ -2827,6 +2965,8 @@ static uint32_t clip_push_retries = 0;      // visible in /status: transient att
 #define HEAR_CLIP_PUSH_REQ_MAX      (HEAR_CLIP_INIT_BODY_MAX + 256u + HEAR_PROV_HOST_MAX + \
                                      HEAR_PROV_TOKEN_MAX + HEAR_CLIP_IDEMPOTENCY_KEY_MAX)
 #define HEAR_PUSH_CONNECT_TIMEOUT_MS 3000u
+// The library default is 120 s; a stalled handshake now runs on the transport task, so bound it.
+#define HEAR_PUSH_HANDSHAKE_TIMEOUT_S 10
 #define HEAR_PUSH_READ_TIMEOUT_MS   2000u
 // How long a push waits for the FIRST byte of the server's answer. Was HEAR_PUSH_READ_TIMEOUT_MS
 // (2 s) through readStringUntil(), and 8% of batches came back as duplicates: the receiver stored
@@ -2956,9 +3096,9 @@ static bool push_now_utc(int64_t *utc_us) {
 static bool push_wait_response(Client &c, uint32_t wait_ms) {
   uint32_t t0 = millis();
   uint64_t due = stream_start();
+  const bool on_loop = !net_on_task();   // on the transport task net_run() pumps instead
   for (;;) {
-    boot_wdt_service();
-    if (i2s_up) stream_pump(&due);
+    if (on_loop) { boot_wdt_service(); if (i2s_up) stream_pump(&due); }
     if (c.available() > 0) return true;
     if (!c.connected()) return false;
     if ((uint32_t)(millis() - t0) >= wait_ms) return false;
@@ -3377,8 +3517,8 @@ static bool spool_read_receipt(Client &c, long content_length, uint8_t *out, siz
   return closed && got > 0 && got < cap;
 }
 
-static bool spool_post_batch(const char *body, size_t body_len, const char *idempotency_key,
-                             int *code_out, size_t *receipt_len_out) {
+static bool spool_post_batch_now(const char *body, size_t body_len, const char *idempotency_key,
+                                 int *code_out, size_t *receipt_len_out) {
   boot_wdt_service();
   if (code_out) *code_out = -2;
   if (receipt_len_out) *receipt_len_out = 0;
@@ -3394,6 +3534,7 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
 #else
   client.setCACert(HEAR_PUSH_CA_CERT);
 #endif
+  client.setHandshakeTimeout(HEAR_PUSH_HANDSHAKE_TIMEOUT_S);
 #else
   WiFiClient client;
 #endif
@@ -3402,6 +3543,7 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
     if (code_out) *code_out = -4;
     return false;
   }
+  net_mark(0);
   static char req[HEAR_SPOOL_BATCH_BODY_MAX + HEAR_PUSH_REQ_HEADER_MAX + 256u];
   int n = snprintf(req, sizeof req,
                    "POST %s HTTP/1.1\r\n"
@@ -3429,6 +3571,7 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
     if (code_out) *code_out = -5;
     return false;
   }
+  net_mark(1);
   boot_wdt_service();
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
   String status_line;
@@ -3465,6 +3608,17 @@ static bool spool_post_batch(const char *body, size_t body_len, const char *idem
     return false;
   }
   return code >= 200 && code < 300;
+}
+
+// The exchange above, on the transport task (net_run): loop() keeps the microphone drained.
+static bool spool_post_batch(const char *body, size_t body_len, const char *idempotency_key,
+                             int *code_out, size_t *receipt_len_out) {
+  struct A { const char *b; size_t n; const char *k; int *c; size_t *r; } a =
+      {body, body_len, idempotency_key, code_out, receipt_len_out};
+  return net_run(NET_SPOOL, [](void *p) -> bool {
+    A *x = (A *)p;
+    return spool_post_batch_now(x->b, x->n, x->k, x->c, x->r);
+  }, &a);
 }
 
 static void spool_init() {
@@ -3605,7 +3759,7 @@ static void push_fill_event(const struct HearPushEvent *src, hear_push_event_t *
   }
 }
 
-static bool push_post_json(const char *path, const char *body, size_t body_len, int *code_out) {
+static bool push_post_json_now(const char *path, const char *body, size_t body_len, int *code_out) {
   boot_wdt_service();
   if (!sta_ok || WiFi.status() != WL_CONNECTED) {
     if (code_out) *code_out = -2;
@@ -3640,6 +3794,7 @@ static bool push_post_json(const char *path, const char *body, size_t body_len, 
   // have. HEAR_PUSH_CA_CERT is overridable in secrets.h for a HEAR_PUSH_HOST with a different CA.
   client.setCACert(HEAR_PUSH_CA_CERT);
 #endif
+  client.setHandshakeTimeout(HEAR_PUSH_HANDSHAKE_TIMEOUT_S);
 #else
   WiFiClient client;
 #endif
@@ -3651,6 +3806,7 @@ static bool push_post_json(const char *path, const char *body, size_t body_len, 
     if (code_out) *code_out = -4;
     return false;
   }
+  net_mark(0);
   const bool have_token = push_token[0];
   // Sized from the wrapped body it carries inline plus its own headers, not independently: the
   // envelope fix below would otherwise just move the truncation (-3) one buffer downstream.
@@ -3699,6 +3855,7 @@ static bool push_post_json(const char *path, const char *body, size_t body_len, 
     if (code_out) *code_out = -5;
     return false;
   }
+  net_mark(1);
   // READ THE STATUS LINE. A write() that lands on the wire is not a write the server accepted --
   // a stale/blank auth token gets a 401 and, before this, the firmware called that success and
   // never told anyone. One bounded read of the "HTTP/1.1 NNN ..." line is enough to know which
@@ -3715,6 +3872,15 @@ static bool push_post_json(const char *path, const char *body, size_t body_len, 
   }
   if (code_out) *code_out = code;
   return code >= 200 && code < 300;
+}
+
+// The exchange above, on the transport task (net_run): loop() keeps the microphone drained.
+static bool push_post_json(const char *path, const char *body, size_t body_len, int *code_out) {
+  struct A { const char *p; const char *b; size_t n; int *c; } a = {path, body, body_len, code_out};
+  return net_run(NET_HB, [](void *v) -> bool {
+    A *x = (A *)v;
+    return push_post_json_now(x->p, x->b, x->n, x->c);
+  }, &a);
 }
 
 static void push_mark_clip_written(const char *path) {
@@ -4219,9 +4385,9 @@ static const char *clip_why(uint8_t st) {
 // init and complete, a bounded and infrequent transfer. `body` may be raw PCM (embedded NULs), so
 // unlike push_post_json's %.*s this writes the header block and body as two separate client.write
 // calls rather than one snprintf.
-static bool clip_push_http(const char *method, const char *path, const char *content_type,
-                           const char *idem_key, const char *digest_hex,
-                           const uint8_t *body, size_t body_len, int *code_out) {
+static bool clip_push_http_now(const char *method, const char *path, const char *content_type,
+                               const char *idem_key, const char *digest_hex,
+                               const uint8_t *body, size_t body_len, int *code_out) {
   boot_wdt_service();
   if (code_out) *code_out = -2;
   if (!sta_ok || WiFi.status() != WL_CONNECTED) return false;
@@ -4235,6 +4401,7 @@ static bool clip_push_http(const char *method, const char *path, const char *con
 #else
   client.setCACert(HEAR_PUSH_CA_CERT);
 #endif
+  client.setHandshakeTimeout(HEAR_PUSH_HANDSHAKE_TIMEOUT_S);
 #else
   WiFiClient client;
 #endif
@@ -4243,6 +4410,7 @@ static bool clip_push_http(const char *method, const char *path, const char *con
     if (code_out) *code_out = -4;
     return false;
   }
+  net_mark(0);
   static char req[HEAR_CLIP_PUSH_REQ_MAX];
   int n = snprintf(req, sizeof req,
                    "%s %s HTTP/1.1\r\n"
@@ -4272,6 +4440,7 @@ static bool clip_push_http(const char *method, const char *path, const char *con
   if (body_len && client.write(body, body_len) != body_len) {
     client.stop(); if (code_out) *code_out = -5; return false;
   }
+  net_mark(1);
   client.setTimeout(HEAR_PUSH_READ_TIMEOUT_MS);
   String status_line;
   if (push_wait_response(client, HEAR_PUSH_RESPONSE_WAIT_MS))
@@ -4284,6 +4453,19 @@ static bool clip_push_http(const char *method, const char *path, const char *con
   }
   if (code_out) *code_out = code;
   return code >= 200 && code < 300;
+}
+
+// The exchange above, on the transport task (net_run): loop() keeps the microphone drained.
+static bool clip_push_http(const char *method, const char *path, const char *content_type,
+                           const char *idem_key, const char *digest_hex,
+                           const uint8_t *body, size_t body_len, int *code_out) {
+  struct A {
+    const char *m, *p, *t, *k, *d; const uint8_t *b; size_t n; int *c;
+  } a = {method, path, content_type, idem_key, digest_hex, body, body_len, code_out};
+  return net_run(NET_CLIP, [](void *v) -> bool {
+    A *x = (A *)v;
+    return clip_push_http_now(x->m, x->p, x->t, x->k, x->d, x->b, x->n, x->c);
+  }, &a);
 }
 
 // ---------------------------------------------------------------- no-SD push: one clip's session
@@ -4660,6 +4842,8 @@ static double measured_fs() {
 // the joined access point are left out (pos null, bssid ""): fleet health tooling reads /status
 // without a token and needs neither.
 static String status_json(bool full) {
+  char net_json[840];
+  net_status_json(net_json, sizeof net_json);
   char push_sha8[9];
   push_token_sha8(push_sha8);
   double fs = measured_fs();
@@ -4682,7 +4866,7 @@ static String status_json(bool full) {
   // unreachable node. tests/test_firmware_csv_schema.py recomputes the exact worst case from the
   // format string and the declared argument widths, including the appended mic diagnostics block,
   // so this stays a bound rather than a sample-derived guess.
-  static char b[8192];
+  static char b[10240];   // +push_net (840) took the worst case past 8192
   // hell_m is height above the WGS84 ELLIPSOID and is the field a geodetic transform wants;
   // hmsl_m is the human-readable one and must not be fed to lat/lon/h -> ECEF.
   char pos_json[400];
@@ -4821,6 +5005,8 @@ static String status_json(bool full) {
     "\"spool\":{\"init_ok\":%s,\"fail_reason\":\"%s\",\"enabled\":%s,\"backlog\":%lu,"
     "\"acked_seq\":%lu,\"next_seq\":%lu,\"oldest_seq\":%lu,\"segments\":%u,"
     "\"failures\":%lu,\"last_code\":%d,\"last_attempt_s\":%lu,\"last_ok_s\":%lu,\"sends_ok\":%lu},"
+    // per-exchange phase timings and the audio dropped while exchanges ran (net_status_json)
+    "\"push_net\":%s,"
     "\"env\":{\"temp_c\":%s,\"press_hpa\":%s,\"c_mps\":%s,\"rh_pct\":%s,\"reads\":%lu,\"fail\":%lu},"
     "\"sd\":%s,\"sd_free_mb\":%lu,\"sd_total_mb\":%lu,"
     "\"cache\":{\"target_free_mb\":%lu,\"target_pct\":%u,\"evicted_files\":%lu,"
@@ -4924,6 +5110,7 @@ static String status_json(bool full) {
     (unsigned long)spool_failures, spool_last_code,
     (unsigned long)spool_last_attempt_s, (unsigned long)spool_last_ok_s,
     (unsigned long)spool_sends_ok,
+    net_json,
     envs_t, envs_p, envs_c, envs_h, (unsigned long)bmp_reads, (unsigned long)bmp_fail,
     sd_ok ? "true" : "false",
     (unsigned long)(sd_ok ? (SD.totalBytes() - SD.usedBytes()) / 1048576UL : 0UL),
