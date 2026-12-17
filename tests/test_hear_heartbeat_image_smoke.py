@@ -193,8 +193,10 @@ def test_the_image_entrypoint_serves_the_probe_the_manifest_polls(receiver):
     assert body["service"] == "hear-heartbeat-receiver"
     # The shape the operator compares before and after the cutover, per gate 1.
     # credentials: the per-node push-token migration state (docs/hear-node-push-tokens.md).
+    # retention: the ledger bounds; off unless --retention-keep is given (the image passes none).
     assert set(body) == {"status", "service", "redis_target", "durable_store", "refusals",
-                         "privacy", "credentials"}
+                         "privacy", "credentials", "retention"}
+    assert body["retention"] == {"enabled": False}
     # This image run mounts no batch credential secret, so batch ingest is closed and the
     # block says why (the receiver itself stays up for heartbeats).
     assert body["credentials"] == {
