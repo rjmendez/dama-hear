@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "5bfd13d32fd47216fec3c44ac4ba17fb74c706d055e51276d09903589b66a66d",
+  "baseline_hash": "c0eefa636968f5cea75ed0bbd62d3b7f04bb11c645d5efd9a7dd8172a317e605",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -490,12 +490,12 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "97daa23f40e75c5cbf96adc1d609a459e0780483a6572e9636c6d528ed1aeb7f",
+        "sha256": "9b139f4db7b644ce05f5a4a0477e1d300946342f1859cb2a59b13c429e64c48b",
         "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "7b20766a7795882586a20ded72181063044d8c37948b41ac70c073dfa8bd3b1b",
+        "sha256": "be0e55b1c9943d2f0d7dfcf3116003a7a0fd187a65233bc83fdd44ec130a6ae7",
         "size_bytes": 6546
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "470e82b26427e7e7a3dc4670baec3ed737efc2b2377db95d2a6de97033b93937"
+    "section_hash": "1064182fcaa3fd1b7efa7bac979b8574640e2b3a711673b9e7b5265be6ac18d8"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
@@ -2733,7 +2733,7 @@
         }
       },
       {
-        "contract_hash": "3d8ffd668a6ee4f07c5c5185e2533e83eec97bd5fd3ab0db85f6d95326c5ec59",
+        "contract_hash": "56cedb3fbdb129d927b4286779dea8a74f8e48c72fdb63d66759fa7cff690b3b",
         "contract_id": "hear.ingest.batch.v1",
         "fixture_files": [
           {
@@ -3346,8 +3346,8 @@
         },
         "schema_file": {
           "path": "contracts/schemas/hear.ingest.batch.v1.schema.json",
-          "sha256": "8e1fb2df5e6c0f5a0f386bcdbadcfd0047dc4d8db783e9d698d63c45d5c3032a",
-          "size_bytes": 4145
+          "sha256": "b40784cbf392fb5c6c56bb43e4ff46b65e0187b11d2dde56cfa5d5632efb9eb8",
+          "size_bytes": 4363
         }
       },
       {
@@ -3552,7 +3552,7 @@
     ],
     "present": true,
     "published_root": "contracts",
-    "section_hash": "a87c434d400f4f31ec4cc252761fff18ee14355a8170cf80133ef72315c082f3"
+    "section_hash": "b5440e896cf8eeccea332da516713693cd3b4bfe097dbe005583175521816009"
   },
   "redis_keys": {
     "keys": [

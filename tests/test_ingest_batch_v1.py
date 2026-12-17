@@ -251,6 +251,31 @@ def test_malformed_batch_id_is_refused():
         assert "batch_id_invalid" in result.reasons or "type_invalid" in result.reasons
 
 
+def _with_boot_epoch(value):
+    frame = _frame("valid-node-batch")
+    frame["producer"] = dict(frame["producer"], boot_epoch_us=value)
+    return frame
+
+
+def test_null_producer_boot_epoch_is_accepted():
+    # hear_node (v0.1.8 .. v0.1.10) sends "boot_epoch_us":null until it has UTC; refusing the
+    # whole frame for it left mach resending one batch ~1.3/s with nothing acknowledged.
+    null_result = BA.validate_batch(_with_boot_epoch(None), **DEV)
+    int_result = BA.validate_batch(_with_boot_epoch(1789495200000000), **DEV)
+    assert null_result.status == "accepted"
+    assert null_result.errors == []
+    assert [i.status for i in null_result.items] == [i.status for i in int_result.items]
+    assert int_result.status == "accepted"
+
+
+def test_non_integer_producer_boot_epoch_is_still_refused():
+    for bad, got in (("1789495200000000", "str"), (1.5, "float"), (True, "bool")):
+        result = BA.validate_batch(_with_boot_epoch(bad), **DEV)
+        assert result.status == "refused"
+        assert result.errors == [{"reason": "type_invalid", "path": "producer.boot_epoch_us",
+                                  "expected": "int_or_null", "got": got}]
+
+
 # --- mixed-version window -----------------------------------------------------------------------
 
 def test_a_receipt_may_not_be_issued_while_an_item_is_untranslated():
