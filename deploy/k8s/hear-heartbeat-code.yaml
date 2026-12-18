@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 512704 B serialised; 512969 B of annotations against a 262144 B cap.
+# apply-mode server: 513477 B serialised; 513742 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '2cd75c2'
-    dama-hear/source-sha256: 'd695814bcc5483d455ea2ecb0f5302918f0bc3e13197575a482e2ad3661cad98'
+    dama-hear/commit: 'd96f87c'
+    dama-hear/source-sha256: 'ba9611a54dac8a8b667b3e8ec11d2566c6272ba5dc70091c66aa70e163076b2d'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '512704'
+    dama-hear/serialised-bytes: '513477'
 data:
   hear__init__.py: |
     
@@ -9374,7 +9374,19 @@ data:
             wifi = _require_object(body.get("wifi"), "wifi")
             if wifi.get("rssi_dbm") is not None:
                 _require_int(wifi, "rssi_dbm")
+        if "health" in body:
+            # The periodic health record (dama-hear#316): optional, but whole when sent -- a partial
+            # block would read on the hub as a node with no drops or no card.
+            health = _require_object(body.get("health"), "health")
+            _require_bool(health, "sd")
+            for key in HEALTH_INT_FIELDS:
+                if _require_int(health, key) < 0:
+                    raise RequestError(f"health.{key} must not be negative")
         return body
+    
+    
+    # The health block's counters (firmware/hear_node/hear_push_payload.h hear_push_health_t).
+    HEALTH_INT_FIELDS = ("drop_s", "drop_samples", "heap_free", "heap_min", "loop_max_ms", "gps_sats")
     
     
     def validate_event_payload(payload: Any) -> Dict[str, Any]:
@@ -9413,6 +9425,8 @@ data:
                 "counters": checked["counters"],
                 "legacy": checked,
             }
+            if "health" in checked:
+                payload["health"] = checked["health"]
         elif telemetry_path == "hear/event":
             if translated.get("event_type") == "dets":
                 translated["event_type"] = "detection_batch_ready"
