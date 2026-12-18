@@ -232,13 +232,55 @@ static inline int hear_clip_sd_name(const char *basename, const char *node, char
   return 1;
 }
 
-// Whether the receiver's answer settles a card clip for good, so the node may delete its copy:
-// a 2xx to complete (the clip was scored -- promoted, or purged with a receipt if it held speech),
-// or a 409 to init or complete (the receiver already holds that clip_key: stored, or purged and
-// terminal). Anything else -- a refused chunk, a 503 because the speech check is unavailable, a
-// connect failure -- leaves the clip on the card for a later try, and the 24 h expiry still
-// applies to it. phase: 0 init, 1 chunk, 2 complete (hear_node.ino's CLIP_PUSH_* order).
-static inline int hear_clip_sd_settled(int phase, int code) {
-  if (phase == 2 && code >= 200 && code < 300) return 1;
-  return (phase == 0 || phase == 2) && code == 409;
+// The string value of "key" in a small flat JSON body (a clip status or a problem document):
+// 1 and out filled when found and it fits, else 0. Not a JSON parser: no escapes are decoded (the
+// values read here are fixed tokens), and the first occurrence of the key wins.
+static inline int hear_clip_json_str(const char *body, size_t len, const char *key, char *out,
+                                     size_t cap) {
+  char pat[40];
+  int pn = snprintf(pat, sizeof pat, "\"%s\"", key);
+  if (pn <= 0 || (size_t)pn >= sizeof pat || !body || !cap) return 0;
+  for (size_t i = 0; i + (size_t)pn <= len; i++) {
+    if (memcmp(body + i, pat, (size_t)pn) != 0) continue;
+    size_t j = i + (size_t)pn;
+    while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+    if (j >= len || body[j] != ':') return 0;
+    j++;
+    while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+    if (j >= len || body[j] != '"') return 0;
+    j++;
+    size_t k = 0;
+    while (j < len && body[j] != '"' && body[j] != '\\') {
+      if (k + 1 >= cap) return 0;
+      out[k++] = body[j++];
+    }
+    if (j >= len || body[j] != '"') return 0;
+    out[k] = 0;
+    return 1;
+  }
+  return 0;
+}
+
+// Whether the receiver's answer settles a card clip for good, so the node may delete its copy.
+// phase: 0 init, 1 chunk, 2 complete (hear_node.ino's CLIP_PUSH_* order); body: the response.
+//   - complete, 2xx, "state":"promoted": the receiver keeps it.
+//   - complete, 2xx, "state":"purged" with "reason":"SPEECH_DETECTED": it held speech and was
+//     destroyed there with a receipt, so the card copy must go too.
+//   - init, 409 with "code" clip_key_already_stored or clip_key_purged: the receiver already
+//     settled this clip_key. Any other 409 (idempotency_conflict stores nothing) is not proof.
+// Everything else keeps the clip on the card, under the 24 h expiry: a purge for a fail-closed
+// reason (vad_inference_error, clip_not_canonical_wav, ...), refused or skipped, a 503 because the
+// speech check is unavailable, a refused chunk, a connect failure.
+static inline int hear_clip_sd_settled(int phase, int code, const char *body, size_t len) {
+  char v[40];
+  if (phase == 2 && code >= 200 && code < 300) {
+    if (!hear_clip_json_str(body, len, "state", v, sizeof v)) return 0;
+    if (strcmp(v, "promoted") == 0) return 1;
+    if (strcmp(v, "purged") != 0) return 0;
+    return hear_clip_json_str(body, len, "reason", v, sizeof v) &&
+           strcmp(v, "SPEECH_DETECTED") == 0;
+  }
+  if (phase == 0 && code == 409 && hear_clip_json_str(body, len, "code", v, sizeof v))
+    return strcmp(v, "clip_key_already_stored") == 0 || strcmp(v, "clip_key_purged") == 0;
+  return 0;
 }

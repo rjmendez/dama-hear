@@ -14,7 +14,9 @@ failure, a chunk read that fails -- keeps it on the card, where the 24 h expiry 
 from __future__ import annotations
 
 import ctypes
+import json
 import re
+import socket
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,8 +25,8 @@ import pytest
 
 from hear import clips as CL
 from hear.privacy import purge as PP
-from tests.test_hear_rx_box2 import (NODE, BOOT, _adapter, _clip_request, _noise_clip,
-                                     _speech_clip, box2_server)
+from tests.test_hear_rx_box2 import (NODE, BOOT, TOKEN, FwClip, _adapter, _noise_clip,
+                                     _speech_clip, box2_server, clipfw)  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 FW = ROOT / "firmware" / "hear_node"
@@ -52,7 +54,9 @@ PRELUDE = r"""
 #include <string>
 #include <unistd.h>
 #include "clip_order.h"
+#include "clip_expiry.h"
 #include "clip_push.h"
+#include "spool_push.h"
 
 #define CLIP_SAMPLES 240000u
 #define CLIP_BYTES (44u + CLIP_SAMPLES * 2u)
@@ -74,6 +78,11 @@ static Det dets[4];
 static const uint32_t det_cap = 4;
 static char node_id[24] = "nyquist";
 static char clip_rand[CLIP_RAND_HEX + 1] = "000000";
+// the node's clock: anchored or not, and now
+static bool sim_time_ok = true;
+static int64_t sim_now_us = 1797000000000000LL;
+static bool ce_time_now(int64_t *now) { *now = sim_now_us; return sim_time_ok; }
+static int64_t ce_sample_utc(uint8_t, uint32_t) { return 0; }
 static int16_t *praw = NULL;
 static uint32_t praw_cap = 0;
 static uint64_t praw_floor(void) { return 0; }
@@ -120,13 +129,22 @@ enum { SDJ_SCENE = 0, SDJ_TICK = 1, SDJ_HEALTH = 2, SDJ_DETS = 3, SDJ_CLIP = 4 }
 static uint32_t sim_sd_jobs[5];
 static bool sd_run(uint8_t kind, bool (*fn)(void *), void *arg) { sim_sd_jobs[kind]++; return fn(arg); }
 
+"""
+
+TRANSPORT = r"""
 // the transport: one request, handed to the test (which sends it to the real receiver)
 typedef int (*http_cb_t)(const char *, const char *, const char *, const char *, const char *,
-                         const uint8_t *, size_t);
+                         const uint8_t *, size_t, char *, size_t);
 static http_cb_t http_cb;
 static bool clip_push_http(const char *m, const char *p, const char *t, const char *k,
                            const char *d, const uint8_t *b, size_t n, int *code) {
-  int c = http_cb(m, p, t, k, d, b, n);
+  // as clip_push_http_now: the body is kept when it fits, else nothing
+  char buf[4096];
+  int c = http_cb(m, p, t, k, d, b, n, buf, sizeof buf);
+  size_t blen = strlen(buf);
+  clip_push_resp_len = 0;
+  if (blen < 512u) { memcpy(clip_push_resp, buf, blen); clip_push_resp_len = blen; }
+  clip_push_resp[clip_push_resp_len] = 0;
   if (code) *code = c;
   return c >= 200 && c < 300;
 }
@@ -135,14 +153,26 @@ static bool clip_push_http(const char *m, const char *p, const char *t, const ch
 HARNESS = r"""
 extern "C" {
 void sim_init(const char *root, http_cb_t cb) { card = root; http_cb = cb; }
-void sim_q_add(const char *nm, uint32_t size) {
+void sim_q_add(const char *nm, uint32_t size, int64_t utc) {
   ClipEnt &c = clip_q[clip_q_n++];
-  snprintf(c.nm, sizeof c.nm, "%s", nm); clip_parse(c.nm, &c.k); c.size = size; c.utc = 0;
+  snprintf(c.nm, sizeof c.nm, "%s", nm); clip_parse(c.nm, &c.k); c.size = size; c.utc = utc;
   clip_used_b += size;
 }
 void sim_q_drop(int i) {                 // what an expiry sweep or an eviction does to clip_q
   memmove(clip_q + i, clip_q + i + 1, sizeof(ClipEnt) * (size_t)(clip_q_n - i - 1));
   clip_q_n--;
+}
+void sim_stale(int code, const char *body) {   // what an earlier session's answer left behind
+  clip_push_last_code = code;
+  snprintf(clip_push_resp, CLIP_PUSH_RESP_MAX, "%s", body);
+  clip_push_resp_len = strlen(clip_push_resp);
+}
+void sim_clock(int ok, int64_t now) { sim_time_ok = ok; sim_now_us = now; }
+int sim_settled(int phase, int code, const char *body) {
+  return hear_clip_sd_settled(phase, code, body, strlen(body));
+}
+int sim_young(int ok, int64_t now, int tb, int64_t row, int64_t smp, int64_t max_age) {
+  return ce_young(ok, now, tb, row, smp, max_age);
 }
 void sim_set(int wifi, int sd, int token) { sim_wifi = wifi; sd_ok = sd; sim_token = token ? "tok" : ""; }
 void sim_pump(uint32_t ms) { sim_ms = ms; sdclip_pump(); }
@@ -152,40 +182,70 @@ long sim_stat(int i) {
   const long v[] = {(long)sdclip_ok, (long)sdclip_gone, (long)sdclip_kept, (long)sdclip_deleted,
                     (long)sdclip_delete_fail, (long)sdclip_read_fail, (long)sdclip_i,
                     (long)clip_q_n, (long)clip_used_b, (long)clip_written, (long)sim_removed,
-                    (long)sim_sd_jobs[SDJ_CLIP]};
+                    (long)sim_sd_jobs[SDJ_CLIP], (long)sdclip_too_old};
   return v[i];
 }
 }
 """
 
 STATS = ("ok", "gone", "kept", "deleted", "delete_fail", "read_fail", "next", "q_n", "used_b",
-         "clip_written", "removes", "card_reads")
+         "clip_written", "removes", "card_reads", "too_old")
 CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                       ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint8),
-                      ctypes.c_size_t)
+                      ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+NOW_US = 1797000000000000
+MINUTE_US = 60 * 1000000
 
 
-def _source() -> str:
+def _raw_request(addr, method, path, content_type, body, *, idem=None, digest=None):
+    """The firmware's clip request (test_hear_rx_box2's framing); (status, raw body bytes)."""
+    head = ("%s %s HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: %s\r\nConnection: close\r\n"
+            "Authorization: Bearer %s\r\n" % (method, path, addr[0], addr[1], content_type, TOKEN))
+    if idem:
+        head += "Idempotency-Key: %s\r\n" % idem
+    if digest:
+        head += "X-Hear-Chunk-SHA256: %s\r\n" % digest
+    head += "Content-Length: %u\r\n\r\n" % len(body)
+    with socket.create_connection(addr, timeout=10) as sock:
+        sock.sendall(head.encode() + body)
+        resp = b"".join(iter(lambda: sock.recv(65536), b""))
+    top, _, payload = resp.partition(b"\r\n\r\n")
+    return int(top.split(b"\r\n", 1)[0][9:12]), payload
+
+
+def _source(init_body_max=None) -> str:
     defines = _defines("HEAR_CLIP_INIT_BODY_MAX", "HEAR_CLIP_COMPLETE_BODY_MAX",
                        "HEAR_CLIP_PUSH_MAX_TRIES", "HEAR_CLIP_PUSH_RETRY_MS")
+    if init_body_max is not None:   # an init body that cannot be built: init fails unsent
+        defines = re.sub(r"#define HEAR_CLIP_INIT_BODY_MAX .*",
+                         "#define HEAR_CLIP_INIT_BODY_MAX %du" % init_body_max, defines)
     globals_ = _between(RULE + "no-SD push (hear.ingest.clip.v1)\n", "#ifndef HEAR_PUSH_PORT")
     session = _between(RULE + "no-SD push: one clip's session\n",
                        "// One chunk of work, called once per loop() pass.")
-    return PRELUDE + defines + globals_ + session + HARNESS
+    return PRELUDE + defines + globals_ + TRANSPORT + session + HARNESS
 
 
-@pytest.fixture(scope="module")
-def fwlib(tmp_path_factory):
+def _build_so(tmp_path_factory, source):
     cxx = shutil.which("c++") or shutil.which("g++")
     if cxx is None:
         pytest.skip("no C++ compiler on PATH: the SD clip upload was NOT executed by this run")
     d = tmp_path_factory.mktemp("sdclip")
     src, so = d / "sdclip.cpp", d / "sdclip.so"
-    src.write_text(_source(), encoding="utf-8")
+    src.write_text(source, encoding="utf-8")
     r = subprocess.run([cxx, "-std=c++17", "-O1", "-fPIC", "-shared", "-w", "-I", str(FW),
                         str(src), "-o", str(so)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
     return so
+
+
+@pytest.fixture(scope="module")
+def fwlib(tmp_path_factory):
+    return _build_so(tmp_path_factory, _source())
+
+
+@pytest.fixture(scope="module")
+def fwlib_no_init(tmp_path_factory):
+    return _build_so(tmp_path_factory, _source(init_body_max=16))
 
 
 class Node:
@@ -197,34 +257,46 @@ class Node:
         # A fresh copy per node: dlopen of the same path returns the same handle and its statics.
         self.card, self.addr, self.fail_code = card, addr, None
         (card / "clips").mkdir(parents=True, exist_ok=True)
-        self.requests = []
+        self.requests, self.answers = [], []
         self._cb = CB(self._http)
         self.lib.sim_q.restype = ctypes.c_char_p
         self.lib.sim_stat.restype = ctypes.c_long
         self.lib.sim_init(str(card).encode(), self._cb)
+        self.lib.sim_clock(1, ctypes.c_int64(NOW_US))
 
-    def _http(self, method, path, ctype, idem, digest, body, n):
+    @staticmethod
+    def _answer(resp, cap, payload: bytes):
+        out = payload[:cap - 1] + b"\0"
+        ctypes.memmove(resp, out, len(out))
+
+    def _http(self, method, path, ctype, idem, digest, body, n, resp, cap):
         raw = ctypes.string_at(body, n)
         self.requests.append((method.decode(), path.decode(), raw))
         if self.fail_code is not None:
+            self._answer(resp, cap, b"")
             return self.fail_code
-        status, _ = _clip_request(self.addr, method.decode(), path.decode(), ctype.decode(), raw,
-                                  idem=idem.decode() if idem else None,
-                                  digest=digest.decode() if digest else None)
+        status, payload = _raw_request(self.addr, method.decode(), path.decode(), ctype.decode(),
+                                       raw, idem=idem.decode() if idem else None,
+                                       digest=digest.decode() if digest else None)
+        self.answers.append((status, payload))
+        self._answer(resp, cap, payload)
         return status
 
     def script(self, answer):
         """Answer requests with answer(method, path) instead of a receiver; still recorded."""
-        def scripted(method, path, *rest):
+        def scripted(method, path, ctype, idem, digest, body, n, resp, cap):
             m, p = method.decode(), path.decode()
             self.requests.append((m, p))
-            return answer(m, p)
+            code, payload = answer(m, p)
+            self._answer(resp, cap, payload)
+            return code
         self._cb = CB(scripted)
         self.lib.sim_init(str(self.card).encode(), self._cb)
 
-    def put(self, name: str, wav: bytes):
+    def put(self, name: str, wav: bytes, age_us: int = MINUTE_US):
+        """A clip on the card, detected age_us before NOW_US (its dets row's utc)."""
         (self.card / "clips" / name).write_bytes(wav)
-        self.lib.sim_q_add(name.encode(), len(wav))
+        self.lib.sim_q_add(name.encode(), len(wav), ctypes.c_int64(NOW_US - age_us if age_us else 0))
 
     def run(self, start_ms=0, max_passes=64):
         """loop() passes, 500 ms apart, until the upload in flight ends (asserted)."""
@@ -351,7 +423,8 @@ def test_a_transport_failure_keeps_the_clip(tmp_path, fwlib):
 def test_a_refused_chunk_keeps_the_clip(tmp_path, fwlib):
     node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
     node.put(_name(240479166), _noise_clip())
-    answers = iter([201, 409])                          # init accepted, then the chunk conflicts
+    answers = iter([(201, b'{"state":"open"}'),         # init accepted, then the chunk conflicts
+                    (409, b'{"code":"chunk_conflict"}')])
     node.script(lambda m, p: next(answers))
     node.run()
     assert [r[0] for r in node.requests] == ["POST", "PUT"]
@@ -403,27 +476,43 @@ def test_nothing_is_sent_without_wifi_a_token_or_a_card(tmp_path, fwlib):
     assert [r[1] for r in node.requests] == ["/v1/ingest/clips"]
 
 
-def _complete_answers(last):
-    """201 to init, 200 to every chunk, `last` to complete."""
-    return lambda m, p: 201 if p == "/v1/ingest/clips" else (last if p.endswith("/complete") else 200)
+def _complete_answers(code, body):
+    """201 to init, 200 to every chunk, (code, body) to complete."""
+    def answer(m, p):
+        if p == "/v1/ingest/clips":
+            return 201, b'{"state":"open"}'
+        return (code, body) if p.endswith("/complete") else (200, b'{"state":"receiving"}')
+    return answer
 
 
-def test_a_409_to_complete_settles_the_clip_as_already_held(tmp_path, fwlib):
+def test_complete_never_settles_on_a_409(tmp_path, fwlib):
     node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
     node.put(_name(240479171), _noise_clip())
-    node.script(_complete_answers(409))
+    node.script(_complete_answers(409, b'{"code":"clip_key_already_stored"}'))
     node.run()
-    assert node.on_card() == []
-    assert node.stats() == dict(STAT0, gone=1, deleted=1, removes=1, card_reads=15)
+    assert node.on_card() == [_name(240479171)]
+    assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044, card_reads=15)
 
 
-def test_twin_a_complete_the_receiver_refuses_keeps_the_clip(tmp_path, fwlib):
+@pytest.mark.parametrize("body", [b'{"state":"refused","reason":"duplicate"}',
+                                  b'{"state":"skipped"}', b'{"upload_id":"x"}', b""])
+def test_a_2xx_complete_that_neither_stored_nor_purged_for_speech_keeps_the_clip(
+        tmp_path, fwlib, body):
     node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
     node.put(_name(240479172), _noise_clip())
-    node.script(_complete_answers(422))                 # e.g. clip_sha256_mismatch
+    node.script(_complete_answers(200, body))
     node.run()
     assert node.on_card() == [_name(240479172)]
     assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044, card_reads=15)
+
+
+def test_twin_a_2xx_complete_that_stored_it_deletes_the_clip(tmp_path, fwlib):
+    node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
+    node.put(_name(240479172), _noise_clip())
+    node.script(_complete_answers(200, b'{"upload_id":"x","state":"promoted"}'))
+    node.run()
+    assert node.on_card() == []
+    assert node.stats() == dict(STAT0, ok=1, deleted=1, removes=1, card_reads=15)
 
 
 def test_the_cursor_follows_the_queue_when_it_shifts_under_an_upload(tmp_path, fwlib):
@@ -431,7 +520,7 @@ def test_the_cursor_follows_the_queue_when_it_shifts_under_an_upload(tmp_path, f
     node.put("clip_000123.wav", _noise_clip())         # skipped: next = 1
     node.put(_name(240479173), _noise_clip())
     node.put(_name(240479174), _noise_clip())
-    node.script(_complete_answers(200))
+    node.script(_complete_answers(200, b'{"state":"promoted"}'))
     node.lib.sim_pump(0)                                # skips the legacy name
     node.lib.sim_pump(500)                              # opens 240479173's upload
     node.lib.sim_q_drop(0)                              # the legacy clip leaves the queue
@@ -439,3 +528,131 @@ def test_the_cursor_follows_the_queue_when_it_shifts_under_an_upload(tmp_path, f
     # 240479173 is gone from index 0; the cursor is back on index 0, which is now 240479174
     assert [node.lib.sim_q(i).decode() for i in range(node.stats()["q_n"])] == [_name(240479174)]
     assert node.stats()["next"] == 0
+
+
+# --------------------------------------------------------------- 409s: only a settled clip_key
+
+def test_an_idempotency_conflict_at_init_is_not_proof_and_keeps_the_clip(tmp_path, fwlib, clipfw):
+    wav = _noise_clip()
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        ring = FwClip(clipfw, 240479180, wav)          # the same window, pushed from the ring
+        assert ring.init(addr)[0] == 201                # and never completed
+        node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card", addr)
+        node.put(_name(240479180), wav)
+        node.run()
+    assert [(st, json.loads(body)["code"]) for st, body in node.answers] == [
+        (409, "idempotency_conflict")]
+    assert node.on_card() == [_name(240479180)]
+    assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044)
+
+
+def test_a_clip_key_the_receiver_purged_is_a_409_and_is_deleted(tmp_path, fwlib):
+    speech = _speech_clip()
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        first = Node(_copy_so(fwlib, tmp_path / "fw1"), tmp_path / "card1", addr)
+        first.put(_name(240479181), speech)
+        first.run()
+        again = Node(_copy_so(fwlib, tmp_path / "fw2"), tmp_path / "card2", addr)
+        again.put(_name(240479181), speech)
+        again.run()
+    assert [(st, json.loads(body)["code"]) for st, body in again.answers] == [
+        (409, "clip_key_purged")]
+    assert again.on_card() == []
+    assert again.stats() == dict(STAT0, gone=1, deleted=1, removes=1)
+
+
+# --------------------------------------------------------------- purged, but not for speech
+
+def test_a_clip_purged_fail_closed_stays_on_the_card(tmp_path, fwlib):
+    wav = bytearray(_noise_clip())
+    wav[22] = 2                                         # header says stereo: not canonical
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card", addr)
+        node.put(_name(240479182), bytes(wav))
+        node.run()
+    status, body = node.answers[-1]
+    done = json.loads(body)
+    assert (status, done["state"], done["reason"]) == (200, "purged", "clip_not_canonical_wav")
+    assert node.on_card() == [_name(240479182)]
+    assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044, card_reads=15)
+
+
+# --------------------------------------------------------------- age: only young clips go up
+
+@pytest.mark.parametrize("age_us,clock_ok", [(61 * MINUTE_US, 1), (0, 1), (MINUTE_US, 0)],
+                         ids=["older-than-an-hour", "age-unknown", "clock-not-anchored"])
+def test_a_clip_too_old_or_of_unknown_age_is_never_sent_and_stays(tmp_path, fwlib, age_us,
+                                                                   clock_ok):
+    node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
+    node.fail_code = 500
+    node.lib.sim_clock(clock_ok, ctypes.c_int64(NOW_US))
+    node.put(_name(240479183), _noise_clip(), age_us=age_us)
+    node.lib.sim_pump(0)
+    node.lib.sim_pump(500)
+    assert node.requests == []
+    assert node.on_card() == [_name(240479183)]
+    assert node.stats() == dict(STAT0, too_old=2, next=1, q_n=1, used_b=480044)
+
+
+def test_twin_a_clip_59_minutes_old_is_sent(tmp_path, fwlib):
+    node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card")
+    node.fail_code = 500
+    node.put(_name(240479184), _noise_clip(), age_us=59 * MINUTE_US)
+    node.lib.sim_pump(0)
+    node.lib.sim_pump(500)
+    assert [r[1] for r in node.requests] == ["/v1/ingest/clips"]
+    assert node.stats()["too_old"] == 0
+
+
+# --------------------------------------------------------------- the two rules, as tables
+
+@pytest.mark.parametrize("phase,code,body,settled", [
+    (2, 200, '{"state":"promoted","pool_path":"clips/x.wav"}', 1),
+    (2, 200, '{"state": "purged", "reason": "SPEECH_DETECTED"}', 1),
+    (2, 200, '{"state":"purged","reason":"vad_inference_error"}', 0),
+    (2, 200, '{"state":"purged","reason":"already_purged"}', 0),
+    (2, 200, '{"state":"purged"}', 0),
+    (2, 200, '{"state":"refused"}', 0),
+    (2, 200, '{"state":"refused","reason":"SPEECH_DETECTED"}', 0),
+    (2, 200, '{"state":xpromoted"}', 0),             # not a JSON string: no state at all
+    (2, 409, '{"code":"clip_key_already_stored"}', 0),
+    (2, 503, '{"code":"clip_complete_failed"}', 0),
+    (0, 409, '{"code":"clip_key_already_stored"}', 1),
+    (0, 409, '{"code":"clip_key_purged"}', 1),
+    (0, 409, '{"code":"idempotency_conflict"}', 0),
+    (0, 409, '', 0),
+    (0, 201, '{"state":"promoted"}', 0),
+    (1, 409, '{"code":"clip_key_purged"}', 0),
+])
+def test_what_settles_a_card_clip(fwlib, tmp_path, phase, code, body, settled):
+    lib = ctypes.CDLL(str(_copy_so(fwlib, tmp_path / "fw")))
+    assert lib.sim_settled(phase, code, body.encode()) == settled
+
+
+@pytest.mark.parametrize("ok,now,tb,row,smp,young", [
+    (1, NOW_US, 0, NOW_US - 59 * MINUTE_US, 0, 1),
+    (1, NOW_US, 0, NOW_US - 60 * MINUTE_US, 0, 0),
+    (1, NOW_US, 0, 0, NOW_US - MINUTE_US, 0),         # sample time counts only for this boot
+    (1, NOW_US, 1, 0, NOW_US - MINUTE_US, 1),
+    (1, NOW_US, 1, 0, 0, 0),
+    (0, NOW_US, 0, NOW_US - MINUTE_US, 0, 0),
+    (1, NOW_US, 0, NOW_US + 2 * MINUTE_US, 0, 0),     # a row from the future is no time
+])
+def test_what_counts_as_young_enough_to_send(fwlib, tmp_path, ok, now, tb, row, smp, young):
+    lib = ctypes.CDLL(str(_copy_so(fwlib, tmp_path / "fw")))
+    i64 = ctypes.c_int64
+    assert lib.sim_young(ok, i64(now), tb, i64(row), i64(smp), i64(60 * MINUTE_US)) == young
+
+
+def test_an_earlier_sessions_409_cannot_settle_a_clip_whose_init_was_never_sent(
+        tmp_path, fwlib_no_init):
+    node = Node(_copy_so(fwlib_no_init, tmp_path / "fw"), tmp_path / "card")
+    node.put(_name(240479185), _noise_clip())
+    node.lib.sim_stale(409, b'{"code":"clip_key_already_stored"}')
+    node.run()
+    assert node.requests == []
+    assert node.on_card() == [_name(240479185)]
+    assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044)

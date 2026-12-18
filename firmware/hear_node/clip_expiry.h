@@ -117,6 +117,21 @@ static inline int ce_judge(int time_ok, int64_t now_us, int this_boot, int64_t r
   return this_boot ? CE_KEEP : CE_EXPIRE;
 }
 
+// Is a card clip young enough to upload (hear_node.ino sdclip_begin)? 1 only when its time is
+// known -- the dets row's utc, or for a clip of the running boot its sample's -- the node's clock is
+// anchored, and it is under max_age_us old. The receiver ages a stored clip from when it arrived,
+// so a clip uploaded at age A lives A + the receiver's retention in all: uploads stop at a small
+// A, and an older clip stays on the card until the 24 h expiry deletes it.
+static inline int ce_young(int time_ok, int64_t now_us, int this_boot, int64_t row_utc,
+                           int64_t sample_utc, int64_t max_age_us) {
+  if (!time_ok || now_us < CE_UTC_FLOOR_US) return 0;
+  int64_t t = 0;
+  if (row_utc >= CE_UTC_FLOOR_US && row_utc <= now_us + CE_FUTURE_SLACK_US) t = row_utc;
+  else if (this_boot && sample_utc >= CE_UTC_FLOOR_US && sample_utc <= now_us + CE_FUTURE_SLACK_US)
+    t = sample_utc;
+  return t && now_us - t < max_age_us;
+}
+
 // Was the clip named nm written by the running boot? Every boot draws a fresh CLIP_RAND_HEX
 // random tag and puts it in each clip name after the sequence (clip_order.h); the sequence alone
 // cannot say, because it is recomputed from what is left on the card after an eviction.
