@@ -20,6 +20,21 @@ typedef struct {
   uint64_t sigma_drift_ns;   // clock_sigma_t.drift_ns
 } hear_push_clock_t;
 
+// Node health, sent with the periodic health record to hear_rx (dama-hear#316): what says whether
+// a node's audio and clock can be trusted, from every node, SD card or not. No audio. `present`
+// 0 (a zero-initialised struct) emits nothing, so every existing heartbeat is byte-for-byte
+// unchanged.
+typedef struct {
+  int present;
+  int sd;                      // the card is mounted
+  unsigned long drop_s;        // PPS seconds that delivered short (acq.drop_s)
+  unsigned long drop_samples;  // samples those seconds were short by
+  unsigned long heap_free;     // internal heap free now
+  unsigned long heap_min;      // lowest internal heap free since boot
+  unsigned long loop_max_ms;   // longest loop() pass in the current health window
+  int gps_sats;                // satellites used
+} hear_push_health_t;
+
 typedef struct {
   const char *device_id;
   const char *node_class;
@@ -41,6 +56,7 @@ typedef struct {
   unsigned long dets_rows_written;
   unsigned long clips_written;
   unsigned long clips_evicted;
+  hear_push_health_t health;
 } hear_push_heartbeat_t;
 
 typedef struct {
@@ -182,17 +198,27 @@ static inline int hear_push_heartbeat_json(const hear_push_heartbeat_t *hb, char
     int m = snprintf(rssi, sizeof rssi, "null");
     if (m <= 0 || (size_t)m >= sizeof rssi) return 0;
   }
+  char health[224] = "";
+  if (hb->health.present) {
+    const hear_push_health_t *h = &hb->health;
+    int k = snprintf(health, sizeof health,
+                     ",\"health\":{\"sd\":%s,\"drop_s\":%lu,\"drop_samples\":%lu,\"heap_free\":%lu,"
+                     "\"heap_min\":%lu,\"loop_max_ms\":%lu,\"gps_sats\":%d}",
+                     h->sd ? "true" : "false", h->drop_s, h->drop_samples, h->heap_free,
+                     h->heap_min, h->loop_max_ms, h->gps_sats);
+    if (k <= 0 || (size_t)k >= sizeof health) return 0;
+  }
   int m = snprintf(
       out, n,
       "{\"telemetry_path\":\"hear/heartbeat\",\"telemetry_schema_version\":1,"
       "\"device_id\":\"%s\",\"ts\":%s,\"ts_ms\":%lld,\"class\":\"%s\",\"fw_version\":\"%s\","
       "\"uptime_s\":%lu,\"gps\":{\"fix\":%d},\"time\":%s,"
       "\"wifi\":{\"rssi_dbm\":%s},\"counters\":{\"scene_rows_written\":%lu,"
-      "\"dets_rows_written\":%lu,\"clips_written\":%lu,\"clips_evicted\":%lu}}",
+      "\"dets_rows_written\":%lu,\"clips_written\":%lu,\"clips_evicted\":%lu}%s}",
       hb->device_id, ts, hear_push_ts_ms(hb->time_valid, hb->utc_us, hb->uptime_s),
       hb->node_class, hb->fw_version, hb->uptime_s, hb->gps_fix,
       time_json, rssi, hb->scene_rows_written, hb->dets_rows_written,
-      hb->clips_written, hb->clips_evicted);
+      hb->clips_written, hb->clips_evicted, health);
   return (m > 0 && (size_t)m < n) ? m : 0;
 }
 

@@ -178,6 +178,48 @@ static inline int hear_spool_build_batch_from_records(const uint8_t *records, si
   return (int)body_len;
 }
 
+// The periodic health record (dama-hear#316) as a one-message batch on the spool's own path, so
+// hear_rx hears from every node at a fixed cadence -- quiet nodes and nodes with no SD card
+// included. It is NOT spooled: a missed health record is superseded by the next one, so it is
+// sent directly and never retried. batch_id and the idempotency key carry an "h" so they can
+// never collide with a spool batch from the same boot. Returns the body length, 0 on any
+// failure (nothing is half-written into key_out).
+static inline int hear_spool_build_health_batch(const hear_push_heartbeat_t *hb,
+                                                const char *sent_at_json, uint32_t batch_sequence,
+                                                uint32_t backlog_records, char *body_out,
+                                                size_t body_cap, char *key_out, size_t key_cap) {
+  char batch_id[96], boot_epoch[32], key[128];
+  if (!hb || !hb->device_id || !hb->device_id[0] || !hb->boot_id || !hb->boot_id[0] ||
+      !sent_at_json || !body_out || !key_out || !key_cap)
+    return 0;
+  if (snprintf(batch_id, sizeof batch_id, "%s-%s-h%lu", hb->device_id, hb->boot_id,
+               (unsigned long)batch_sequence) >= (int)sizeof batch_id)
+    return 0;
+  if (hb->boot_epoch_us > 0)
+    snprintf(boot_epoch, sizeof boot_epoch, "%lld", (long long)hb->boot_epoch_us);
+  else
+    snprintf(boot_epoch, sizeof boot_epoch, "null");
+  int n = snprintf(body_out, body_cap,
+                   "{\"batch_schema_version\":1,\"batch_id\":\"%s\",\"device_id\":\"%s\","
+                   "\"sent_at\":%s,\"producer\":{\"boot_id\":\"%s\",\"boot_epoch_us\":%s,"
+                   "\"batch_sequence\":%lu,\"spool_backlog\":%lu},\"messages\":[",
+                   batch_id, hb->device_id, sent_at_json, hb->boot_id, boot_epoch,
+                   (unsigned long)batch_sequence, (unsigned long)backlog_records);
+  if (n <= 0 || (size_t)n >= body_cap) return 0;
+  int m = hear_push_heartbeat_json(hb, body_out + n, body_cap - (size_t)n);
+  if (m <= 0 || (size_t)n + (size_t)m + 3u > body_cap) return 0;
+  n += m;
+  body_out[n++] = ']';
+  body_out[n++] = '}';
+  body_out[n] = '\0';
+  uint32_t crc = hear_spool_crc32((const uint8_t *)body_out, (size_t)n);
+  int k = snprintf(key, sizeof key, "%s.%s.h%lu.%08lx", hb->device_id, hb->boot_id,
+                   (unsigned long)batch_sequence, (unsigned long)crc);
+  if (k <= 0 || (size_t)k >= sizeof key || (size_t)k >= key_cap) return 0;
+  memcpy(key_out, key, (size_t)k + 1u);
+  return n;
+}
+
 static inline int hear_spool_receipt_matches_batch_id(const uint8_t *body, size_t body_len,
                                                       const char *batch_id) {
   size_t pos = 0;

@@ -4158,6 +4158,59 @@ static void push_pump() {
   push_send_heartbeat();
 }
 
+#if HEAR_SPOOL
+// ---------------------------------------------------------------- periodic health record to hear_rx
+// dama-hear#316: the hub marks a node silent after 300 s with no record at hear_rx, and a node
+// only reached hear_rx through its spool -- so a quiet node read silent, and a node with no SD card
+// (no spool) never reached it at all. Every HEAR_HEALTH_PERIOD_MS each node now sends one health
+// record (the heartbeat body plus a "health" block: card, drops, heap, loop, satellites; no
+// audio) as a one-message batch on the spool's path, card or not. Not spooled and not retried: the
+// next record supersedes a lost one. The body is built in spool_batch_body, which only spool_pump
+// otherwise uses, and both run in turn from loop().
+#define HEAR_HEALTH_PERIOD_MS 60000u
+#define HEAR_HEALTH_FIRST_MS  15000u
+static uint32_t health_next_ms = HEAR_HEALTH_FIRST_MS;
+static uint32_t health_seq = 1;
+static uint32_t health_ok = 0, health_fail = 0, health_last_ok_s = 0;
+static int health_last_code = 0;
+
+static void health_fill(hear_push_heartbeat_t *hb) {
+  push_fill_heartbeat(hb);
+  hb->health.present = 1;
+  hb->health.sd = sd_ok ? 1 : 0;
+  hb->health.drop_s = drop_seconds;
+  hb->health.drop_samples = drop_samples;
+  hb->health.heap_free = ESP.getFreeHeap();
+  hb->health.heap_min = ESP.getMinFreeHeap();
+  hb->health.loop_max_ms = loop_max_us / 1000u;
+  hb->health.gps_sats = gps_sats;
+}
+
+static void health_pump() {
+  if (!sta_ok || WiFi.status() != WL_CONNECTED || !push_token_runtime()[0]) return;
+  if ((int32_t)(millis() - health_next_ms) < 0) return;
+  health_next_ms = millis() + HEAR_HEALTH_PERIOD_MS;
+  hear_push_heartbeat_t hb = {};
+  health_fill(&hb);
+  char sent_at[40], key[128];
+  int64_t utc_us = 0;
+  bool have_utc = push_now_utc(&utc_us);
+  int n = 0;
+  if (hear_push_ts_field(have_utc ? 1 : 0, have_utc ? utc_us : 0, sent_at, sizeof sent_at))
+    n = hear_spool_build_health_batch(&hb, sent_at, health_seq, spool_backlog_records,
+                                      spool_batch_body, sizeof spool_batch_body, key, sizeof key);
+  if (n <= 0) { health_fail++; health_last_code = -5; return; }
+  health_seq++;
+  int code = 0;
+  size_t receipt_len = 0;
+  bool ok = spool_post_batch(spool_batch_body, (size_t)n, key, &code, &receipt_len);
+  health_last_code = code;
+  if (ok) { health_ok++; health_last_ok_s = push_uptime_s(); }
+  else health_fail++;
+}
+// ---------------------------------------------------------------- end health record
+#endif
+
 static void clip_name(char *out, size_t n, uint32_t seq, uint32_t sample) {
 
   // node first: a clip is the one artefact that gets copied off the card and mailed around,
@@ -5191,6 +5244,8 @@ static String status_json(bool full) {
     "\"spool\":{\"init_ok\":%s,\"fail_reason\":\"%s\",\"enabled\":%s,\"backlog\":%lu,"
     "\"acked_seq\":%lu,\"next_seq\":%lu,\"oldest_seq\":%lu,\"segments\":%u,"
     "\"failures\":%lu,\"last_code\":%d,\"last_attempt_s\":%lu,\"last_ok_s\":%lu,\"sends_ok\":%lu},"
+    // the periodic health record to hear_rx (health_pump): sent, failed, last HTTP code
+    "\"health_rx\":{\"ok\":%lu,\"fail\":%lu,\"last_code\":%d,\"last_ok_s\":%lu},"
     // per-exchange phase timings and the audio dropped while exchanges ran (net_status_json)
     "\"push_net\":%s,\"sd_jobs\":%s,"
     "\"env\":{\"temp_c\":%s,\"press_hpa\":%s,\"c_mps\":%s,\"rh_pct\":%s,\"reads\":%lu,\"fail\":%lu},"
@@ -5296,6 +5351,8 @@ static String status_json(bool full) {
     (unsigned long)spool_failures, spool_last_code,
     (unsigned long)spool_last_attempt_s, (unsigned long)spool_last_ok_s,
     (unsigned long)spool_sends_ok,
+    (unsigned long)health_ok, (unsigned long)health_fail, health_last_code,
+    (unsigned long)health_last_ok_s,
     net_json, sd_json,
     envs_t, envs_p, envs_c, envs_h, (unsigned long)bmp_reads, (unsigned long)bmp_fail,
     sd_ok ? "true" : "false",
@@ -7682,6 +7739,7 @@ void loop() {
   push_pump();
 #if HEAR_SPOOL
   spool_pump();
+  health_pump();
 #endif
 
   static uint32_t last = 0;
