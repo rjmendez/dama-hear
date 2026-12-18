@@ -2620,7 +2620,8 @@ class BatchIngestAdapter:
                                      detail="clip init body must be a JSON object")
         self._bind_shared(cred, body.get("device_id"))
         credential_device_id = str(body.get("device_id")) if cred.site_scoped else cred.device_id
-        reason = CU.validate_init(body, credential_device_id=credential_device_id)
+        reason = CU.validate_init(body, credential_device_id=credential_device_id,
+                                  now_utc_s=time.time())
         if reason is not None:
             raise ProblemDetailError(status=422, code=reason, detail="clip init was refused")
         self._note_use(cred, body.get("device_id"))
@@ -2658,11 +2659,18 @@ class BatchIngestAdapter:
         if existing is not None:
             same = all(existing.get(key) == body.get(key) for key in (
                 "device_id", "node", "boot", "sample", "clip_basename",
-                "clip_bytes", "chunk_bytes", "upload_source", "upload_id", "captured_utc_us",
+                "clip_bytes", "chunk_bytes", "upload_source", "upload_id",
             ))
             if not same:
                 raise ProblemDetailError(status=409, code="idempotency_conflict",
                                          detail="upload_id was reused with different metadata")
+            # The capture time is not identity: a card clip's stamp can be re-derived between
+            # attempts. The first one stored is kept; one arriving for an upload that had none is
+            # recorded, so the clip is still aged from capture.
+            if existing.get("captured_utc_us") is None and body.get("captured_utc_us") is not None:
+                existing["captured_utc_us"] = body["captured_utc_us"]
+                existing["updated_at"] = utc_now()
+                self._write_clip_meta(root, existing)
             return self._clip_response(existing, request_id=request_id)
         now = utc_now()
         meta: Dict[str, Any] = {
