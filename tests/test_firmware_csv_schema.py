@@ -200,7 +200,7 @@ def test_the_health_header_declares_exactly_what_its_writer_emits():
     blk = _strip_comments(src[i:])
     k = blk.index("=")
     hdr = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', blk[k:blk.index(";", k)])).split(",")
-    fmt, args = _call(src, 'f.printf("%s,%lld', "(unsigned long)stream_stall_n);")
+    fmt, args = _call(src, "snprintf(health_line, HEALTH_LINE_MAX,", "(unsigned long)stream_stall_n);")
     assert len(hdr) == 69, "the health header has %d columns" % len(hdr)
     assert len(hdr) == len(SPEC.findall(fmt)) == len(args), (
         "health.csv declares %d columns, its format has %d conversions and %d arguments"
@@ -247,6 +247,23 @@ def _string_arg_width(src, arg):
     return 64
 
 
+def test_the_widest_health_row_fits_the_line_it_is_formatted_into():
+    """The health row is formatted on loop() into HEALTH_LINE_MAX bytes and only the card write
+    goes to the worker; a row that does not fit is logged and NOT written (a cut row has the wrong
+    columns). So the line has to hold the widest row the format can produce, sized like /status:
+    every conversion at the widest value its own argument can carry."""
+    src = _source()
+    fmt, args = _call(src, "snprintf(health_line, HEALTH_LINE_MAX,", "(unsigned long)stream_stall_n);")
+    specs = SPEC.findall(fmt)
+    assert len(specs) == len(args) == 69
+    widths = {"%lu": 10, "%llu": 20, "%lld": 20, "%ld": 11, "%d": 11, "%u": 10}
+    worst = len(SPEC.sub("", fmt))
+    for sp, arg in zip(specs, args):
+        worst += _string_arg_width(src, arg) if sp == "%s" else widths.get(sp, 24)
+    cap = int(re.search(r"#define HEALTH_LINE_MAX (\d+)u", src).group(1))
+    assert (cap, worst < cap) == (2048, True), worst
+
+
 def test_status_json_cannot_truncate_into_invalid_json():
     """snprintf truncates silently, and a truncated /status is not a short answer -- it is invalid
     JSON, which every consumer reads as an unreachable node. The buffer has to be sized from the
@@ -261,8 +278,11 @@ def test_status_json_cannot_truncate_into_invalid_json():
     worst = len(SPEC.sub("", fmt))
     for sp, arg in zip(specs, args):
         worst += _string_arg_width(src, arg) if sp == "%s" else widths.get(sp, 24)
-    m = re.search(r"static char b\[(\d+)\];", src)
+    m = re.search(r"#define STATUS_JSON_MAX (\d+)u", src)
     assert m, "the /status buffer moved"
+    # ...and the one snprintf that fills it is bounded by that same size
+    i = src.index("static String status_json(bool full) {")
+    assert src.index("snprintf(b, STATUS_JSON_MAX,", i) < src.index('"{\\"node\\":\\"%s\\"', i)
     assert int(m.group(1)) > worst, (
         "/status can emit %d bytes into a %s-byte buffer" % (worst, m.group(1)))
     # ⚠️and the bound is not academic: it is already past the 3072 this buffer used to be.

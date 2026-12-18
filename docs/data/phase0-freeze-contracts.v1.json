@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "981c4b51594a3bd58035e0f86797caf3eefe5ca9ea52596da439eeb163840e75",
+  "baseline_hash": "fd35eee3dc3a99406801933d57f434fbd3ccd5daf0414482450d90555a9b81bc",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "4a949eaad9870ca365ebd4987c32c7ba58750da69a297f18d74b6e95146cc85c",
+    "section_hash": "414508c177dbf9b6c530a165a133e6687926e3672ef2a4f617c6a51def044838",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "e99d9df154872a2482b91f2ffdafbc1c5b8b71da681763647dd1e6c215a3f928",
-        "size_bytes": 57996
+        "sha256": "d1f1ef61b59afa66d26573d3a6f9f211064ee332ae6ec164a4594c3959872bea",
+        "size_bytes": 62887
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,13 +323,13 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "7fafcfb149d619882b00044bf30ca7d8038ff4817b1494b3af93eab819799bfc",
-        "size_bytes": 384759
+        "sha256": "4c21cec56f6b1738ecc7342bb415bb9a8ad4907a7ebfba8f6c666b115fff94af",
+        "size_bytes": 425524
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
-        "sha256": "afc76e125418a3e24fca56b1796be88989279feba79d4026c11137d5ec297259",
-        "size_bytes": 7623
+        "sha256": "ad2692948ee3660d82a1ba87e1b9fdee79aadf2e1854806a90f02704ecd61b45",
+        "size_bytes": 10954
       },
       {
         "path": "firmware/hear_node/mel_impulse.h",
@@ -480,8 +480,8 @@
       },
       {
         "path": "deploy/k8s/hear-drain.yaml",
-        "sha256": "36fe387c2894edded89b23561beee584ffddb6e185ff20e2dd10f2323f785f54",
-        "size_bytes": 19586
+        "sha256": "b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4",
+        "size_bytes": 20033
       },
       {
         "path": "deploy/k8s/hear-embed.yaml",
@@ -490,12 +490,12 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "8521c97ef920d727ba870139829b5d727fa7c39071e215ef46fb82fab5a1234f",
+        "sha256": "9b139f4db7b644ce05f5a4a0477e1d300946342f1859cb2a59b13c429e64c48b",
         "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "824a8134c4b98ebe0609925ee68ed2c98ccf8a5a0ca644a6a8c8132ede784dcd",
+        "sha256": "be0e55b1c9943d2f0d7dfcf3116003a7a0fd187a65233bc83fdd44ec130a6ae7",
         "size_bytes": 6546
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "488864d8cd2db193b96fec42b52b894132405785fca1c9febfdd89feca763f69"
+    "section_hash": "1064182fcaa3fd1b7efa7bac979b8574640e2b3a711673b9e7b5265be6ac18d8"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
@@ -2733,7 +2733,7 @@
         }
       },
       {
-        "contract_hash": "3d8ffd668a6ee4f07c5c5185e2533e83eec97bd5fd3ab0db85f6d95326c5ec59",
+        "contract_hash": "56cedb3fbdb129d927b4286779dea8a74f8e48c72fdb63d66759fa7cff690b3b",
         "contract_id": "hear.ingest.batch.v1",
         "fixture_files": [
           {
@@ -3346,8 +3346,8 @@
         },
         "schema_file": {
           "path": "contracts/schemas/hear.ingest.batch.v1.schema.json",
-          "sha256": "8e1fb2df5e6c0f5a0f386bcdbadcfd0047dc4d8db783e9d698d63c45d5c3032a",
-          "size_bytes": 4145
+          "sha256": "b40784cbf392fb5c6c56bb43e4ff46b65e0187b11d2dde56cfa5d5632efb9eb8",
+          "size_bytes": 4363
         }
       },
       {
@@ -3552,7 +3552,7 @@
     ],
     "present": true,
     "published_root": "contracts",
-    "section_hash": "a87c434d400f4f31ec4cc252761fff18ee14355a8170cf80133ef72315c082f3"
+    "section_hash": "b5440e896cf8eeccea332da516713693cd3b4bfe097dbe005583175521816009"
   },
   "redis_keys": {
     "keys": [

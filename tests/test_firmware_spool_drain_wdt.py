@@ -69,17 +69,19 @@ FUNCS = [_fn(CODE, s) for s in (
     "static uint32_t spool_backoff_ms(", "static void spool_schedule_send(",
     "static bool spool_read_small_file(", "static bool spool_write_small_file(",
     "static bool spool_parse_segment_name(", "static void spool_sort_segments(",
-    "static bool spool_rewrite_segment_prefix(", "static bool spool_scan_segments(",
+    "static bool spool_rewrite_segment_prefix(", "static void spool_recount(",
+    "static bool spool_scan_segments(",
     "static void spool_load_watermark(", "static bool spool_apply_watermark(",
     "static void spool_drop_acked(", "static bool spool_collect_batch(",
     "static bool spool_read_receipt(", "static bool spool_append_event(",
     "static void spool_pump(")]
 # The real spool_post_batch, under another name: spool_pump() above is driven against a recording
 # stand-in, and this one against a scripted socket.
-REAL_POST = _fn(CODE, "static bool spool_post_batch(").replace(
-    "static bool spool_post_batch(", "static bool real_spool_post_batch(", 1)
+REAL_POST = _fn(CODE, "static bool push_wait_response(") + "\n\n" + _fn(CODE, "static bool spool_post_batch_now(").replace(
+    "static bool spool_post_batch_now(", "static bool real_spool_post_batch(", 1)
 DEFINES = "".join("#define %s %s\n" % (n, _define(CODE, n)) for n in (
-    "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
+    "HEAR_PUSH_BODY_MAX", "HEAR_PUSH_READ_TIMEOUT_MS", "HEAR_PUSH_RESPONSE_WAIT_MS",
+    "HEAR_PUSH_RETRY_BASE_MS", "HEAR_PUSH_HEARTBEAT_MAX_MS",
     "HEAR_PUSH_FAIL_LOG_MS"))
 SPOOL_TYPES = _block(CODE, "#define HEAR_SPOOL_FLUSH_MS")
 SPOOL_STATE = _block(CODE, "static bool spool_enabled = false;")
@@ -107,6 +109,21 @@ static void sim_charge_us(uint64_t us) {
 static uint32_t millis(void) { return (uint32_t)(sim_us / 1000ULL); }
 static void delay(uint32_t ms) { sim_charge_us((uint64_t)ms * 1000ULL); }
 static void boot_wdt_service(void) { sim_last_feed_us = sim_us; }
+// The audio pump as push_wait_response() sees it: each call drains the I2S DMA. The longest
+// stretch without one is what the DMA has to hold.
+static bool i2s_up = true;
+// The exchange runs on the push transport task on the node (net_run); here it runs on the test's
+// thread, which plays loop() unless sim_on_net_task says it is that task.
+static bool sim_on_net_task = false;
+static bool net_on_task(void) { return sim_on_net_task; }
+static void net_mark(int) {}
+static uint64_t sim_last_pump_us, sim_max_pump_gap_us;
+static uint64_t stream_start(void) { return sim_us; }
+static void stream_pump(uint64_t *due) {
+  uint64_t gap = sim_us - sim_last_pump_us;
+  if (gap > sim_max_pump_gap_us) sim_max_pump_gap_us = gap;
+  sim_last_pump_us = sim_us; *due = sim_us;
+}
 #define random sim_random
 #define logf sim_logf
 static long sim_random(long n) { return n / 2; }
@@ -338,13 +355,28 @@ int sim_set_watermark(uint32_t acked) {
 }
 int sim_append(int n) { HearPushEvent ev; int ok = 0; for (int i = 0; i < n; ++i) ok += spool_append_event(&ev) ? 1 : 0; return ok; }
 uint32_t sim_next_seq(void) { return spool_next_seq; }
+// The running counter, set to whatever a drifted node held. Nothing in the sketch sets it this
+// way; it stands in for the undercount nyquist showed (backlog=3 declared on a batch of 8).
+void sim_force_backlog(uint32_t n) { spool_backlog_records = n; }
 int sim_has_file(const char *p) { return sim_files.count(p) != 0; }
+uint32_t sim_post_took_ms(void) { return millis(); }
+uint32_t sim_post_max_pump_gap_us(void) { return (uint32_t)sim_max_pump_gap_us; }
+void sim_set_i2s_up(int up) { i2s_up = up != 0; }
+void sim_set_on_net_task(int on) { sim_on_net_task = on != 0; }
+uint64_t sim_last_feed_ms(void) { return sim_last_feed_us / 1000ULL; }
+uint32_t sim_post_max_gap_ms(void) { return (uint32_t)(sim_max_gap_us / 1000ULL); }
+int sim_post_panicked(void) { return sim_panic; }
 int sim_post(const uint8_t *rsp, size_t len, uint32_t split_at, uint32_t second_ms, uint32_t close_ms,
              int *code, size_t *receipt_len) {
   sim_rsp = rsp; sim_rsp_len = len; sim_rsp_pos = 0; sim_rsp_split = split_at;
   sim_rsp_second_ms = second_ms; sim_rsp_close_ms = close_ms; sim_request.clear();
   sim_us = sim_last_feed_us = 0; sim_panic = 0; sim_max_gap_us = 0;
-  return real_spool_post_batch("{}", 2, "k", code, receipt_len) ? 1 : 0;
+  sim_last_pump_us = 0; sim_max_pump_gap_us = 0;
+  int ok = real_spool_post_batch("{}", 2, "k", code, receipt_len) ? 1 : 0;
+  // ...and the stretch from the last pump to the return counts too (no pump at all: all of it).
+  if (i2s_up && sim_us - sim_last_pump_us > sim_max_pump_gap_us)
+    sim_max_pump_gap_us = sim_us - sim_last_pump_us;
+  return ok;
 }
 uint32_t sim_watermark_acked(void) {
   hear_spool_watermark_t wm;
@@ -401,7 +433,7 @@ def sim(tmp_path_factory):
     lib.sim_post.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                              ctypes.c_uint32, ctypes.POINTER(ctypes.c_int),
                              ctypes.POINTER(ctypes.c_size_t)]
-    for name in ("sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
+    for name in ("sim_post_max_pump_gap_us", "sim_post_took_ms", "sim_post_max_gap_ms", "sim_next_seq", "sim_max_gap_ms", "sim_backlog", "sim_acked", "sim_oldest", "sim_failures",
                  "sim_segments", "sim_watermark_acked", "sim_posted_first"):
         getattr(lib, name).restype = ctypes.c_uint32
     lib.sim_receipt.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_long, ctypes.c_uint32,
@@ -676,3 +708,174 @@ def test_an_accepted_post_whose_receipt_comes_in_a_later_record_is_acked(sim):
 def test_a_refused_post_is_not_acked_whatever_its_body(sim):
     rsp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
     assert _post(sim, rsp, len(rsp), 0, 60_000) == (0, 404, 9)
+
+
+# ------------------------------------------------- a slow receiver is waited for, inside the watchdog
+# 8% of nyquist's batches were duplicates: the receiver stored the batch and answered after the
+# node's 2 s read timeout, so the node re-sent it. The first byte is now waited for up to
+# HEAR_PUSH_RESPONSE_WAIT_MS with the watchdog fed every pass.
+
+RESPONSE_WAIT_MS = int(_define(CODE, "HEAR_PUSH_RESPONSE_WAIT_MS").rstrip("u"))
+
+
+def test_the_response_wait_is_eight_seconds():
+    assert RESPONSE_WAIT_MS == 8000
+
+
+def test_an_answer_after_three_and_a_half_seconds_is_acked_inside_the_watchdog(sim):
+    # Was: 2 s of readStringUntil, no status line, code -6, the batch re-sent.
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert (sim.sim_post_panicked(), sim.sim_post_took_ms() >= 3500) == (0, True)
+    assert sim.sim_post_max_gap_ms() < WDT_MS
+
+
+def test_an_answer_just_inside_the_wait_is_acked(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS - 10, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_panicked() == 0
+
+
+def test_twin_no_answer_within_the_wait_gives_up_without_a_watchdog_reset(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS + 1000, 60_000) == (0, -6, 0)
+    assert (sim.sim_post_panicked(), sim.sim_post_took_ms()) == (0, RESPONSE_WAIT_MS)
+
+
+# The I2S DMA holds 6 x 240 samples: 30 ms at the XIAO's 48 kHz acquisition rate, 10 ms at the
+# fastest board's. The wait must reach the pump far more often than either: every 1 ms pass.
+def test_audio_is_pumped_all_through_an_eight_second_wait(sim):
+    # Was: delay(5) and nothing else for up to 8 s inside loop() -- 8 s of dropped samples.
+    sim.sim_set_i2s_up(1)
+    assert _post(sim, HEAD + RECEIPT, 0, RESPONSE_WAIT_MS + 1000, 60_000) == (0, -6, 0)
+    assert sim.sim_post_took_ms() == RESPONSE_WAIT_MS
+    assert sim.sim_post_max_pump_gap_us() <= 2000
+
+
+def test_audio_is_pumped_until_a_late_answer_arrives(sim):
+    sim.sim_set_i2s_up(1)
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_max_pump_gap_us() <= 2000
+
+
+def test_twin_before_i2s_is_up_the_wait_does_not_touch_the_pump(sim):
+    sim.sim_set_i2s_up(0)
+    try:
+        assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+        assert sim.sim_post_max_pump_gap_us() == 0
+    finally:
+        sim.sim_set_i2s_up(1)
+
+
+def test_on_the_transport_task_the_wait_leaves_pumping_and_feeding_to_loop(sim):
+    # net_run() pumps and feeds from loop() while the exchange runs on its own task; the same
+    # code pumping there too would drain the I2S from two tasks at once.
+    sim.sim_set_on_net_task(1)
+    try:
+        assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+        assert sim.sim_post_max_pump_gap_us() == sim.sim_post_took_ms() * 1000
+    finally:
+        sim.sim_set_on_net_task(0)
+
+
+def test_twin_on_loop_the_wait_pumps(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, 3500, 60_000) == (1, 202, len(RECEIPT))
+    assert sim.sim_post_max_pump_gap_us() <= 2000
+
+
+def test_a_peer_that_closes_without_answering_is_not_waited_for(sim):
+    assert _post(sim, HEAD + RECEIPT, 0, 60_000, 300) == (0, -6, 0)
+    assert sim.sim_post_took_ms() < 400
+
+
+# ------------------------------------------------- the backlog is the card's, not a running count
+
+def test_a_low_backlog_counter_no_longer_strands_records(sim):
+    # nyquist 2026-12-16: a batch declared backlog=3 while carrying 8, and seg-0001-0040 kept 2
+    # records that were never sent. The old code subtracted the 8 acked from 3, clamped to 0, and
+    # spool_pump() stops at 0. Now the count is recomputed from the segments after every ack.
+    n = _boot(sim, 3, per_seg=10)
+    sim.sim_force_backlog(3)
+    sim.sim_pass()                     # under a full batch: this pass arms the flush timer
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()
+    assert (sim.sim_acked(), sim.sim_backlog(), sim.sim_oldest()) == (8, n - 8, 9)
+    for _ in range(4):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_backlog(), sim.sim_file_count()) == (n, 0, 0)
+
+
+def test_twin_an_exact_counter_drains_the_same_way(sim):
+    n = _boot(sim, 3, per_seg=10)
+    for _ in range(5):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_backlog(), sim.sim_file_count()) == (n, 0, 0)
+
+
+def test_a_high_counter_with_nothing_left_settles_to_zero_without_posting(sim):
+    n = _drain(sim)
+    posts = sim.sim_post_count()
+    sim.sim_force_backlog(5)
+    sim.sim_pass()                     # arms the flush timer
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()                     # collect reads every segment and finds nothing
+    assert (sim.sim_post_count() - posts, sim.sim_backlog(), sim.sim_oldest()) == (0, 0, n + 1)
+
+
+def test_listed_segments_with_nothing_unacked_settle_a_high_counter(sim):
+    # Segments whose removes failed stay listed, fully acknowledged: collect reads them all,
+    # gathers nothing, and the count says so instead of retrying on every pass.
+    n = _boot(sim, 3, per_seg=10)
+    sim.sim_set(7, 1, 0, 1)            # removes fail
+    for _ in range(5):
+        sim.sim_pass()
+    assert (sim.sim_watermark_acked(), sim.sim_segments(), sim.sim_backlog()) == (n, 3, 0)
+    posts = sim.sim_post_count()
+    sim.sim_force_backlog(5)
+    sim.sim_pass()
+    sim.sim_advance_ms(60_000)
+    sim.sim_pass()
+    assert (sim.sim_post_count() - posts, sim.sim_backlog(), sim.sim_oldest()) == (0, 0, n + 1)
+
+
+def test_appends_count_from_the_segments(sim):
+    n = _boot(sim, 3, per_seg=10, acked=25)
+    assert sim.sim_backlog() == 5
+    assert sim.sim_append(3) == 3
+    assert (sim.sim_backlog(), sim.sim_next_seq(), sim.sim_oldest()) == (8, n + 4, 26)
+
+
+@pytest.fixture(scope="module")
+def unacked(tmp_path_factory):
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no cc on PATH: spool_push.h could not be compiled")
+    d = tmp_path_factory.mktemp("spool_unacked")
+    (d / "w.c").write_text(
+        '#include "spool_push.h"\n'
+        "unsigned w_un(unsigned f, unsigned l, unsigned r, unsigned a)"
+        "{ return hear_spool_unacked_in_segment(f, l, r, a); }\n"
+        "unsigned w_old(unsigned f, unsigned l, unsigned r, unsigned a)"
+        "{ return hear_spool_oldest_unacked_in_segment(f, l, r, a); }\n")
+    so = d / "w.so"
+    r = subprocess.run([cc, "-O2", "-fPIC", "-shared", "-Wall", "-Werror", "-I", str(FW),
+                        str(d / "w.c"), "-o", str(so)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lib = ctypes.CDLL(str(so))
+    for name in ("w_un", "w_old"):
+        getattr(lib, name).argtypes = [ctypes.c_uint32] * 4
+        getattr(lib, name).restype = ctypes.c_uint32
+    return lib
+
+
+@pytest.mark.parametrize("first,last,records,acked,want,oldest", [
+    (11, 20, 10, 20, 0, 0),     # last == watermark: all acked
+    (11, 20, 10, 19, 1, 20),    # one left
+    (11, 20, 10, 10, 10, 11),   # first is the next one: all of it
+    (11, 20, 10, 0, 10, 11),
+    (11, 20, 10, 14, 6, 15),    # partway
+    (11, 20, 5, 12, 5, 13),     # gaps (records lost to corruption): capped at records
+    (11, 20, 10, 11, 9, 12),    # watermark AT first: first is acked, nine left
+    (11, 20, 0, 15, 0, 0),      # an empty segment holds nothing
+    (11, 20, 0, 0, 0, 0),       # an empty segment holds nothing
+])
+def test_unacked_in_a_segment(unacked, first, last, records, acked, want, oldest):
+    assert (unacked.w_un(first, last, records, acked),
+            unacked.w_old(first, last, records, acked)) == (want, oldest)

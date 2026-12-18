@@ -19,9 +19,11 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1301,3 +1303,1053 @@ def test_rc_caps_cloudflared_itself_not_only_its_supervisor(tmp_path):
     rc, calls = _run_tunnel_rc(tmp_path)
     child = calls.split(" -o %s " % (tmp_path / "log" / "tunnel.log"), 1)[1]
     assert (rc, child.startswith("limits -v 2048m /bin/sh -c ")) == (0, True)
+
+
+# --------------------------------------------------------------- bounded ledger retention
+#
+# box2 runs --cache none, so nothing in rx.sqlite3 is ever cache-acknowledged and the old
+# acknowledged-only prune reclaimed nothing. Retention keeps the newest N rows of each table by
+# insertion order; no timestamp is read, so no clock can change what is deleted.
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+KEEP = HR.RETENTION_KEEP_MIN          # smallest N the store takes
+
+
+def _ago(**kw) -> str:
+    return HR._iso(NOW - timedelta(**kw))
+
+
+def _ledger(tmp_path):
+    return HR.SqliteDurableRecordStore(str(tmp_path / "rx.sqlite3"))
+
+
+def _event(store, event_id: str, received_at: str, *, promoted: bool = True) -> None:
+    store.batch_persist_event(event_id, SITE, NODE, "node-http", "detection", None, received_at,
+                              True, None, "{}", "b-" + event_id, 0, "node:" + NODE, "device",
+                              "k", idempotency_key="nyquist.key." + event_id)
+    if promoted:
+        store.batch_store_promotion(event_id=event_id, state="skipped", reason="test")
+
+
+def _ids(store, sql: str) -> list:
+    con = sqlite3.connect(store.path)
+    try:
+        return [r[0] for r in con.execute(sql)]
+    finally:
+        con.close()
+
+
+def _durable(store, uid: str, created_at: str) -> None:
+    con = sqlite3.connect(store.path)
+    try:
+        con.execute("INSERT INTO durable_records (record_uid, telemetry_path, device_id, "
+                    "idempotency_key, payload_json, received_at, receiver_schema_version, "
+                    "created_at, durable_schema_version) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (uid, "hear/heartbeat", NODE, None, "{}", created_at, 1, created_at, 1))
+        con.execute("INSERT INTO cache_attempts (record_uid, cache_target, outcome, created_at) "
+                    "VALUES (?, 'none', 'failed', ?)", (uid, created_at))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _fill(store, rows, *, durable=False):
+    """Many ledger rows in one transaction (the per-row API commits each; the unit under test
+    here is the prune, not the writer). rows: [(id, stamp)], in insertion order."""
+    con = sqlite3.connect(store.path)
+    try:
+        if durable:
+            con.executemany(
+                "INSERT INTO durable_records (record_uid, telemetry_path, device_id, "
+                "idempotency_key, payload_json, received_at, receiver_schema_version, "
+                "created_at, durable_schema_version) VALUES (?,?,?,?,?,?,?,?,?)",
+                [(i, "hear/heartbeat", NODE, None, "{}", t, 1, t, 1) for i, t in rows])
+            con.executemany("INSERT INTO cache_attempts (record_uid, cache_target, outcome, "
+                            "created_at) VALUES (?, 'none', 'failed', ?)", rows)
+        else:
+            con.executemany(
+                "INSERT INTO batch_events (event_id, site_id, device_id, source, kind, "
+                "observed_at, received_at, dispatchable, raw_ref, envelope_json, batch_id, "
+                "item_index, principal_id, credential_scope, key_id) "
+                "VALUES (?,?,?,'node-http','detection',NULL,?,1,NULL,'{}','b',0,?,'device','k')",
+                [(i, SITE, NODE, t, "node:" + NODE) for i, t in rows])
+            con.executemany("INSERT INTO batch_outbox (event_id, state, created_at) "
+                            "VALUES (?, 'pending', ?)", rows)
+            con.executemany("INSERT INTO batch_promotions (event_id, state, created_at, "
+                            "updated_at) VALUES (?, 'skipped', ?, ?)",
+                            [(i, t, t) for i, t in rows])
+        con.commit()
+    finally:
+        con.close()
+
+
+def _bounded(tmp_path, **kw):
+    store = _ledger(tmp_path)
+    kw.setdefault("keep", {"batch_events": KEEP, "batch_receipts": KEEP,
+                           "batch_refusals": KEEP, "durable_records": KEEP})
+    kw.setdefault("include_unacknowledged", True)
+    store.configure_retention(**kw)
+    return store
+
+
+def test_the_oldest_rows_beyond_n_go_with_their_children_and_n_stay(tmp_path):
+    store = _bounded(tmp_path)
+    _event(store, "e00000", _ago(minutes=1))           # one through the real writer
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(1, KEEP + 3)])
+    _fill(store, [("d%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)], durable=True)
+    got = store.prune_retention()
+    assert got == {"batch_events": 3, "batch_receipts": 0, "batch_refusals": 0,
+                   "durable_records": 2}
+    kept = ["e%05d" % n for n in range(3, KEEP + 3)]
+    assert _ids(store, "SELECT event_id FROM batch_events ORDER BY rowid") == kept
+    assert _ids(store, "SELECT event_id FROM batch_outbox ORDER BY event_id") == kept
+    assert _ids(store, "SELECT event_id FROM batch_promotions ORDER BY event_id") == kept
+    assert _ids(store, "SELECT record_uid FROM durable_records ORDER BY id")[:1] == ["d00002"]
+    assert _ids(store, "SELECT COUNT(*) FROM cache_attempts") == [KEEP]
+    assert store.prune_retention()["batch_events"] == 0
+
+
+def test_a_table_at_or_under_n_loses_nothing(tmp_path):
+    store = _bounded(tmp_path)
+    _fill(store, [("e%05d" % n, _ago(days=900)) for n in range(KEEP)])
+    assert store.prune_retention()["batch_events"] == 0
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
+
+
+STAMPS = {
+    "all recent": lambda n: _ago(minutes=1),
+    "all ancient": lambda n: "1970-01-01T00:00:00Z",
+    "far future": lambda n: "2427-01-01T00:00:00Z",
+    "reversed": lambda n: _ago(days=n),
+    "jumping": lambda n: (_ago(days=-400) if n % 3 == 0 else _ago(days=400)),
+    "not a timestamp": lambda n: "garbage-%d" % n,
+}
+
+
+def test_no_timestamp_value_changes_what_is_deleted(tmp_path):
+    survivors = {}
+    for name, stamp in STAMPS.items():
+        store = _bounded(tmp_path / name.replace(" ", "-"))
+        _fill(store, [("e%05d" % n, stamp(n)) for n in range(KEEP + 7)])
+        _fill(store, [("d%05d" % n, stamp(n)) for n in range(KEEP + 7)], durable=True)
+        got = store.prune_retention()
+        survivors[name] = (got["batch_events"], got["durable_records"],
+                           _ids(store, "SELECT event_id FROM batch_events ORDER BY rowid"),
+                           _ids(store, "SELECT record_uid FROM durable_records ORDER BY id"))
+    want = (7, 7, ["e%05d" % n for n in range(7, KEEP + 7)],
+            ["d%05d" % n for n in range(7, KEEP + 7)])
+    assert survivors == {name: want for name in STAMPS}
+
+
+def test_unacknowledged_durable_records_stay_when_the_cache_is_on(tmp_path):
+    store = _bounded(tmp_path, include_unacknowledged=False)
+    _fill(store, [("d%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)], durable=True)
+    got = store.prune_retention()
+    assert "durable_records" not in got
+    assert _ids(store, "SELECT COUNT(*) FROM durable_records") == [KEEP + 2]
+
+
+def test_a_table_not_named_is_not_bounded(tmp_path):
+    store = _bounded(tmp_path, keep={"batch_receipts": KEEP})
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(KEEP + 2)])
+    assert store.prune_retention() == {"batch_receipts": 0}
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP + 2]
+
+
+def test_receipts_and_refusals_are_bounded_too(tmp_path):
+    store = _bounded(tmp_path)
+    for n in range(2):                                 # the real writers
+        store.batch_store_receipt(idempotency_scope="scope-%05d" % n, request_fingerprint="f",
+                                  response_status=200, response_body="{}", site_id=SITE,
+                                  principal_id="p", batch_id="b", request_id="r",
+                                  idempotency_key="key-%05d" % n)
+        store.batch_record_frame_refusal(
+            raw=b"x%05d" % n, reasons=["batch_empty"], source="batch-http", adapter="a",
+            received_at=_ago(minutes=1), batch_id=None, raw_ref=None, site_id=SITE,
+            device_id=NODE, principal_id="p", credential_scope="device", key_id=None,
+            request_id="r-%05d" % n)
+    con = sqlite3.connect(store.path)
+    try:
+        con.executemany(
+            "INSERT INTO batch_receipts (idempotency_scope, request_fingerprint, response_status, "
+            "response_body, site_id, principal_id, batch_id, request_id, created_at, "
+            "idempotency_key) SELECT 'scope-' || ?, request_fingerprint, response_status, "
+            "response_body, site_id, principal_id, batch_id, request_id, created_at, 'key-' || ? "
+            "FROM batch_receipts WHERE idempotency_scope = 'scope-00001'",
+            [("%05d" % n, "%05d" % n) for n in range(2, KEEP + 1)])
+        cols = [r[1] for r in con.execute("PRAGMA table_info(batch_refusals)")]
+        sel = ", ".join("'u-' || ?" if c == "refusal_uid" else "'r-' || ?" if c == "request_id"
+                        else c for c in cols)
+        con.executemany("INSERT INTO batch_refusals (%s) SELECT %s FROM batch_refusals "
+                        "WHERE request_id = 'r-00001'" % (", ".join(cols), sel),
+                        [("%05d" % n, "%05d" % n) for n in range(2, KEEP + 1)])
+        con.commit()
+    finally:
+        con.close()
+    got = store.prune_retention()
+    assert (got["batch_receipts"], got["batch_refusals"]) == (1, 1)
+    assert _ids(store, "SELECT idempotency_key FROM batch_receipts ORDER BY rowid")[0] == (
+        "key-00001")
+    assert _ids(store, "SELECT request_id FROM batch_refusals ORDER BY rowid")[0] == "r-00001"
+
+
+def _over_by_five(tmp_path, **kw):
+    store = _bounded(tmp_path, sweep_limit=2, **kw)
+    _fill(store, [("e%05d" % n, _ago(minutes=1)) for n in range(KEEP + 5)])
+    return store
+
+
+def test_each_sweep_deletes_at_most_sweep_limit_times_max_batches(tmp_path):
+    store = _over_by_five(tmp_path, max_batches=1)
+    got = [store.prune_retention() for _ in range(4)]
+    assert [g["batch_events"] for g in got] == [2, 2, 1, 0]
+    assert [g.get("backlog_batch_events") for g in got] == [1, 1, None, None]
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
+
+
+def test_a_sweep_runs_batches_until_it_keeps_up(tmp_path):
+    store = _over_by_five(tmp_path)
+    got = store.prune_retention()
+    assert (got["batch_events"], got.get("backlog_batch_events")) == (5, None)
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [KEEP]
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"keep": {"batch_events": KEEP - 1}}, "retention keep for batch_events must be an integer >= 1000"),
+    ({"keep": {"batch_events": True}}, "retention keep for batch_events must be an integer"),
+    ({"keep": {"nope": KEEP}}, "retention names unknown table"),
+    ({"keep": {}}, "retention needs at least one table=N"),
+    ({"keep": {"batch_events": KEEP}, "sweep_limit": 0}, "retention sweep limit must be at least 1"),
+    ({"keep": {"batch_events": KEEP}, "max_batches": 0}, "retention max batches must be at least 1"),
+])
+def test_a_policy_that_could_empty_the_ledger_is_refused(tmp_path, kw, why):
+    with pytest.raises(ValueError, match=why):
+        _ledger(tmp_path).configure_retention(include_unacknowledged=True, **kw)
+
+
+def test_a_sound_policy_is_taken(tmp_path):
+    store = _bounded(tmp_path, keep={"batch_events": 200000, "batch_receipts": 30000})
+    assert store.retention == {"keep": {"batch_events": 200000, "batch_receipts": 30000},
+                               "include_unacknowledged": True, "sweep_limit": 5000,
+                               "max_batches": 50}
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("batch_events=200000,batch_receipts=30000",
+     {"batch_events": 200000, "batch_receipts": 30000}),
+    ("", {}),
+])
+def test_retention_keep_parses(raw, want):
+    assert HR.parse_retention_keep(raw) == want
+
+
+@pytest.mark.parametrize("raw,why", [
+    ("batch_events", "retention keep must be table=N"),
+    ("batch_events=-5", "retention keep must be table=N"),
+    ("batch_events=1000,batch_events=2000", "retention keep names batch_events twice"),
+])
+def test_malformed_retention_keep_is_refused(raw, why):
+    with pytest.raises(ValueError, match=why):
+        HR.parse_retention_keep(raw)
+
+
+def test_rc_bounds_the_ledger_from_measured_inflow():
+    args = HR.parse_args(_rc_receiver_args())
+    assert args.retention_keep == {"batch_events": 200000, "batch_receipts": 30000,
+                                   "batch_refusals": 20000, "durable_records": 50000}
+    # 72 h at 3x the measured 820 batch events/h (box2, 2026-12-16), with headroom.
+    assert args.retention_keep["batch_events"] > 72 * 3 * 820
+    assert (args.durable_prune_interval_s, args.durable_retention_days) == (3600.0, 14)
+
+
+def test_the_raw_idempotency_key_is_stored_with_events_and_receipt(tmp_path, spoolfw):
+    body = ctypes.create_string_buffer(8192)
+    key = ctypes.create_string_buffer(128)
+    n = spoolfw.w_batch(41, 3, body, len(body), key)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    with box2_server(adapter) as addr:
+        assert _post_batch(addr, body.raw[:n], key.value.decode(), spoolfw)[0] == 200
+    store = adapter.durable_store
+    assert _ids(store, "SELECT DISTINCT idempotency_key FROM batch_events") == [key.value.decode()]
+    assert _ids(store, "SELECT COUNT(*) FROM batch_events") == [3]
+    assert _ids(store, "SELECT idempotency_key FROM batch_receipts") == [key.value.decode()]
+
+
+def test_an_older_ledger_gains_the_key_column_and_keeps_its_rows(tmp_path):
+    path = tmp_path / "rx.sqlite3"
+    con = sqlite3.connect(str(path))
+    con.execute("CREATE TABLE batch_events (event_id TEXT PRIMARY KEY, site_id TEXT NOT NULL, "
+                "device_id TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, "
+                "observed_at TEXT, received_at TEXT NOT NULL, dispatchable INTEGER NOT NULL, "
+                "raw_ref TEXT, envelope_json TEXT NOT NULL, batch_id TEXT NOT NULL, "
+                "item_index INTEGER NOT NULL, principal_id TEXT NOT NULL, "
+                "credential_scope TEXT NOT NULL, key_id TEXT)")
+    con.execute("INSERT INTO batch_events VALUES ('ev-old', 's', 'n', 'src', 'k', NULL, 't', 1, "
+                "NULL, '{}', 'b', 0, 'p', 'site', NULL)")
+    con.commit()
+    con.close()
+    store = HR.SqliteDurableRecordStore(str(path))
+    assert _ids(store, "SELECT event_id || ':' || IFNULL(idempotency_key, 'NULL') "
+                       "FROM batch_events") == ["ev-old:NULL"]
+    _event(store, "ev-new", _ago(hours=1), promoted=False)
+    assert _ids(store, "SELECT idempotency_key FROM batch_events WHERE event_id = 'ev-new'") == [
+        "nyquist.key.ev-new"]
+
+
+def test_healthz_reports_the_ledger_bounds(tmp_path):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    adapter.durable_store.configure_retention(keep={"batch_events": 200000},
+                                              include_unacknowledged=True)
+    with box2_server(adapter) as addr:
+        status, health = _send(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n"
+                                     b"Connection: close\r\n\r\n")
+    assert status == 200
+    ret = health["retention"]
+    assert (ret["enabled"], ret["keep"]) == (True, {"batch_events": 200000})
+    assert ret["tables"]["batch_events"] == {"rows": 0}
+# --------------------------------------------------------------- per-node push tokens (S1)
+#
+# The firmware's own spool batch (spoolfw, device "nyquist") and clip init (clipfw) are pushed
+# with a node's own token, another node's token, and the legacy shared token, against the box2
+# receiver. The shared token keeps working for a node until that node has its own (a deployed
+# node is never cut off), and is refused for it from then on.
+
+NYQ_TOKEN = "nyquist-own-push-token-for-tests"
+KAS_TOKEN = "kasami-own-push-token-for-tests"
+
+
+def _node_credentials(tmp_path, *, nodes, shared=True, supersede=None) -> str:
+    supersede = set(nodes) if supersede is None else set(supersede)
+    rows = []
+    if shared:
+        rows.append({"principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
+                     "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
+                     "legacy_shared": True,
+                     "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()})
+    for node, token in nodes.items():
+        rows.append({"principal_id": "node:" + node, "site_id": SITE, "scope": "device",
+                     "device_id": node, "permissions": ["ingest:write", "clip:write"],
+                     "key_id": "node:" + node, "supersedes_shared": node in supersede,
+                     "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+    path = tmp_path / "credentials.json"
+    path.write_text(json.dumps({"credentials": rows}), encoding="utf-8")
+    return str(path)
+
+
+def _node_adapter(tmp_path, *, nodes, shared=True, shared_mode="accept", supersede=None, **kw):
+    durable = HR.make_durable_store("sqlite", str(tmp_path / "rx.sqlite3"))
+    creds = HR.BatchCredentialStore.from_file(
+        _node_credentials(tmp_path, nodes=nodes, shared=shared, supersede=supersede),
+        shared_mode=shared_mode)
+    return HR.BatchIngestAdapter(durable, creds, raw_root=str(tmp_path / "raw"),
+                                 pool_root=str(tmp_path / "pool"), adapter_version="test",
+                                 vad=PP.BandEnergyVAD(), batch_audio="refuse", **kw)
+
+
+def _fw_batch(spoolfw) -> tuple[bytes, str]:
+    body = ctypes.create_string_buffer(8192)
+    key = ctypes.create_string_buffer(128)
+    n = spoolfw.w_batch(41, 3, body, len(body), key)
+    assert n > 0
+    return body.raw[:n], key.value.decode()
+
+
+def _post_batch_as(addr, body: bytes, key: str, fw, token: str) -> tuple[int, dict]:
+    head = ("POST %s HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: %s\r\nAccept: %s\r\n"
+            "Connection: close\r\nAuthorization: Bearer %s\r\nIdempotency-Key: %s\r\n"
+            "Content-Length: %u\r\n\r\n" % (fw.w_str(0).decode(), addr[0], addr[1],
+                                            fw.w_str(1).decode(), fw.w_str(2).decode(), token,
+                                            key, len(body)))
+    return _send(addr, head.encode() + body)
+
+
+def _stored_events(adapter) -> list[tuple[str, str]]:
+    con = sqlite3.connect(str(adapter.durable_store.path))
+    try:
+        return [(r[0], r[1]) for r in con.execute(
+            "SELECT device_id, principal_id FROM batch_events ORDER BY item_index")]
+    finally:
+        con.close()
+
+
+def _frame_refusals(adapter) -> list[str]:
+    con = sqlite3.connect(str(adapter.durable_store.path))
+    try:
+        return [r[0] for r in con.execute("SELECT reasons_json FROM batch_refusals")]
+    finally:
+        con.close()
+
+
+def test_a_nodes_own_token_writes_as_that_node(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"nyquist": NYQ_TOKEN, "kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, raw, key, spoolfw, NYQ_TOKEN)
+    assert status == 200, receipt
+    assert [r["status"] for r in receipt["results"]] == ["accepted", "accepted", "accepted"]
+    assert _stored_events(adapter) == [("nyquist", "node:nyquist")] * 3
+
+
+def test_a_nodes_token_cannot_write_as_another_node(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"nyquist": NYQ_TOKEN, "kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        status, body = _post_batch_as(addr, raw, key, spoolfw, KAS_TOKEN)
+    assert (status, body["code"]) == (422, "device_identity_mismatch")
+    assert _stored_events(adapter) == []
+
+
+def test_the_shared_token_still_writes_for_a_node_without_its_own(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, raw, key, spoolfw, TOKEN)
+    assert status == 200, receipt
+    assert [r["status"] for r in receipt["results"]] == ["accepted", "accepted", "accepted"]
+    assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")] * 3
+    health = adapter.credentials_health()
+    assert (health["shared_mode"], health["enrolled_devices"], health["still_on_shared"]) == (
+        "accept", ["kasami"], ["nyquist"])
+
+
+def test_the_shared_token_is_refused_for_a_node_that_has_its_own(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"nyquist": NYQ_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        status, body = _post_batch_as(addr, raw, key, spoolfw, TOKEN)
+    assert (status, body["code"]) == (403, "credential_superseded")
+    assert _stored_events(adapter) == []
+    assert [json.loads(r) for r in _frame_refusals(adapter)] == [{"reasons": ["credential_superseded"]}]
+    assert adapter.credentials_health()["still_on_shared"] == []
+
+
+def test_a_node_row_without_supersedes_shared_does_not_cut_the_node_off(tmp_path, spoolfw):
+    # Rollout: the node's row goes into the file before the node is re-provisioned. Until the
+    # row says supersedes_shared, the shared token the node still holds must keep working, and
+    # the node's own token works as well.
+    raw, key = _fw_batch(spoolfw)
+    stored = {}
+    for name, token in (("shared", TOKEN), ("own", NYQ_TOKEN)):
+        (tmp_path / name).mkdir()
+        adapter = _node_adapter(tmp_path / name, nodes={"nyquist": NYQ_TOKEN}, supersede=())
+        with box2_server(adapter) as addr:
+            status, receipt = _post_batch_as(addr, raw, key, spoolfw, token)
+        assert status == 200, receipt
+        assert [r["status"] for r in receipt["results"]] == ["accepted"] * 3
+        stored[name] = _stored_events(adapter)
+    assert stored == {"shared": [("nyquist", "fleet:hear-node")] * 3,
+                      "own": [("nyquist", "node:nyquist")] * 3}
+    health = adapter.credentials_health()
+    assert (health["enrolled_devices"], health["shared_retired_for"]) == (["nyquist"], [])
+    assert health["last_use"]["nyquist"]["credential"] == "device"
+
+
+@pytest.mark.parametrize("token,frame_device", [
+    (TOKEN, "rankine"),          # shared token, a frame naming a node with no token of its own
+    (KAS_TOKEN, "kasami"),       # kasami's own token, a frame naming kasami
+])
+def test_items_naming_another_node_are_refused_inside_an_admitted_frame(tmp_path, spoolfw,
+                                                                        token, frame_device):
+    raw, key = _fw_batch(spoolfw)
+    frame = json.loads(raw)
+    frame["device_id"] = frame_device                    # the firmware's items say nyquist
+    frame["batch_id"] = frame["batch_id"].replace("nyquist", frame_device)
+    adapter = _node_adapter(tmp_path, nodes={"nyquist": NYQ_TOKEN, "kasami": KAS_TOKEN})
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, json.dumps(frame).encode(), key, spoolfw, token)
+    assert status == 200, receipt
+
+    assert [r["reasons"] for r in receipt["results"]] == [["item_identity_mismatch"]] * 3
+    assert _stored_events(adapter) == []
+
+
+def test_refuse_retires_the_shared_token_before_any_body_byte_is_read(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN}, shared_mode="refuse")
+    with box2_server(adapter) as addr:
+        # Headers promise a body that is never sent: the answer comes from the headers alone.
+        status, _h, body, _t = _send_headers(addr, _batch_head(addr, 4096, token=TOKEN))
+    assert (status, body["code"]) == (403, "credential_retired")
+    assert _all_files(tmp_path / "raw") == []
+
+
+def test_refuse_still_admits_a_nodes_own_token(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"nyquist": NYQ_TOKEN}, shared_mode="refuse")
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, raw, key, spoolfw, NYQ_TOKEN)
+    assert status == 200, receipt
+    assert adapter.credentials_health()["last_use"]["nyquist"]["credential"] == "device"
+
+
+def _init_as(addr, clip, token):
+    return _clip_request(addr, "POST", clip.fw.w_str(0).decode(), clip.fw.w_str(1).decode(),
+                         clip.init_body, idem=clip.init_idem, token=token)
+
+
+@pytest.mark.parametrize("nodes,token,want", [
+    ({"nyquist": NYQ_TOKEN}, NYQ_TOKEN, (201, None)),
+    ({"nyquist": NYQ_TOKEN, "kasami": KAS_TOKEN}, KAS_TOKEN, (422, "device_identity_mismatch")),
+    ({"kasami": KAS_TOKEN}, TOKEN, (201, None)),
+    ({"nyquist": NYQ_TOKEN}, TOKEN, (403, "credential_superseded")),
+])
+def test_clip_init_binds_the_token_to_the_node(tmp_path, clipfw, nodes, token, want):
+    adapter = _node_adapter(tmp_path, nodes=nodes)
+    clip = FwClip(clipfw, 240479162, _noise_clip())
+    with box2_server(adapter) as addr:
+        status, body = _init_as(addr, clip, token)
+    assert (status, body.get("code") if status >= 400 else None) == want
+
+
+@pytest.mark.parametrize("row,why", [
+    ({"scope": "device", "device_id": "nyquist", "legacy_shared": True},
+     "credential 0 legacy_shared requires scope site"),
+    ({"scope": "site", "legacy_shared": "yes"},
+     "credential 0 legacy_shared must be true or false"),
+    ({"scope": "site", "supersedes_shared": True},
+     "credential 0 supersedes_shared requires scope device"),
+    ({"scope": "device", "device_id": "nyquist", "supersedes_shared": 1},
+     "credential 0 supersedes_shared must be true or false"),
+])
+def test_a_malformed_legacy_shared_row_is_refused(tmp_path, row, why):
+    base = {"principal_id": "p", "site_id": SITE, "permissions": ["ingest:write"],
+            "token_sha256": "a" * 64}
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({"credentials": [dict(base, **row)]}), encoding="utf-8")
+    with pytest.raises(ValueError, match=why):
+        HR.BatchCredentialStore.from_file(str(path))
+
+
+def test_a_well_formed_legacy_shared_row_loads(tmp_path):
+    path = _node_credentials(tmp_path, nodes={"nyquist": NYQ_TOKEN})
+    store = HR.BatchCredentialStore.from_file(path)
+    shared = store.authenticate("Bearer " + TOKEN)
+    own = store.authenticate("Bearer " + NYQ_TOKEN)
+    assert (shared.legacy_shared, shared.scope, shared.device_id) == (True, "site", None)
+    assert (own.legacy_shared, own.scope, own.device_id) == (False, "device", "nyquist")
+
+
+def test_two_tokens_for_one_node_or_one_token_twice_are_refused(tmp_path):
+    rows = [{"principal_id": "node:a", "site_id": SITE, "scope": "device", "device_id": "a",
+             "permissions": ["ingest:write"], "token_sha256": h}
+            for h in ("a" * 64, "b" * 64)]
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({"credentials": rows}), encoding="utf-8")
+    with pytest.raises(ValueError, match="credential 1 device a already has a token"):
+        HR.BatchCredentialStore.from_file(str(path))
+    rows[1]["device_id"] = "b"
+    rows[1]["token_sha256"] = "a" * 64
+    path.write_text(json.dumps({"credentials": rows}), encoding="utf-8")
+    with pytest.raises(ValueError, match="credential 1 repeats the token of credential 0"):
+        HR.BatchCredentialStore.from_file(str(path))
+
+
+def test_an_unknown_shared_mode_is_refused():
+    with pytest.raises(ValueError, match="shared credential mode must be accept or refuse"):
+        HR.BatchCredentialStore([], shared_mode="maybe")
+
+
+@pytest.mark.parametrize("mode", ["accept", "refuse"])
+def test_both_shared_modes_are_taken(mode):
+    store = HR.BatchCredentialStore([], shared_mode=mode)
+    assert (store.shared_mode, store.enrolled_devices) == (mode, frozenset())
+
+
+def test_rc_accepts_the_shared_token_by_default_and_passes_the_switch():
+    args = HR.parse_args(_rc_receiver_args())
+    assert args.shared_credential == "accept"
+    assert HR.parse_args(["--shared-credential", "refuse"]).shared_credential == "refuse"
+
+
+def test_healthz_reports_who_still_uses_the_shared_token(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        assert _post_batch_as(addr, raw, key, spoolfw, TOKEN)[0] == 200
+        status, health = _send(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n"
+                                     b"Connection: close\r\n\r\n")
+    assert status == 200
+    creds = health["credentials"]
+    assert (creds["shared_configured"], creds["enrolled_devices"], creds["still_on_shared"]) == (
+        True, ["kasami"], ["nyquist"])
+    assert creds["last_use"]["nyquist"]["credential"] == "shared"
+    assert NYQ_TOKEN not in json.dumps(health) and TOKEN not in json.dumps(health)
+
+
+# --------------------------------------------------------------- the speech check (V1, V3)
+
+class _SileroSession:
+    """A scripted Silero v5 ONNX session: `canary` until armed, then `p` for every window.
+
+    It drives hear/privacy/silero_vad.py's real SileroVAD and decision rule; only the network's
+    output is scripted. 576 samples is the 16 kHz window the module feeds."""
+
+    class _Spec:
+        def __init__(self, name, shape):
+            self.name, self.shape = name, shape
+
+    def __init__(self, p: float, canary: float = 0.95):
+        from hear.privacy import silero_vad as V
+        self.p, self.canary, self.armed = p, canary, False
+        self._shape = list(V.STATE_SHAPE)
+        self._inputs = [self._Spec("input", [1, "n"]), self._Spec("sr", []),
+                        self._Spec("state", self._shape)]
+
+    def get_inputs(self):
+        return self._inputs
+
+    def run(self, _outputs, feed):
+        import numpy as np
+        window = np.asarray(feed["input"]).shape[-1]
+        prob = (self.p if self.armed else self.canary) if window == 576 else 0.001
+        return [np.array([[prob]], dtype=np.float32),
+                np.asarray(feed["state"], dtype=np.float32).reshape(self._shape)]
+
+
+@pytest.fixture
+def silero_at(monkeypatch):
+    """Make Silero load with a scripted session scoring `p`; records the threshold it was given
+    by the receiver's own call chain (hear_rx -> purge.load_vad -> silero_vad.load_vad)."""
+    from hear.privacy import silero_vad as V
+    real = V.load_vad
+    seen = []
+
+    def arm(p):
+        def load(threshold=V.DEFAULT_THRESHOLD, min_speech_ms=V.DEFAULT_MIN_SPEECH_MS,
+                 model_path=None, session=None):
+            seen.append(threshold)
+            sess = _SileroSession(p)
+            detector = real(threshold=threshold, min_speech_ms=min_speech_ms, session=sess)
+            sess.armed = True
+            return detector
+        monkeypatch.setattr(V, "load_vad", load)
+        return seen
+    return arm
+
+
+def _clip_envelope_7() -> dict:
+    return {"kind": "clip", "device_id": NODE, "observed_at": None, "clock": {"valid": False},
+            "payload": {"clip": "/clips/%s-%s-%010d.wav" % (NODE, BOOT, 7),
+                        "wav_b64": base64.b64encode(_noise_clip()).decode("ascii")}}
+
+
+def test_the_receiver_judges_clips_at_the_privacy_modules_threshold(tmp_path, silero_at):
+    seen = silero_at(0.0)
+    adapter = _adapter(tmp_path, vad_engine="silero")
+    assert adapter.promoter.speech_check_error() is None
+    assert seen == [PP.DEFAULT_THRESHOLD]
+    assert adapter.privacy_health()["speech_check"]["threshold"] == PP.DEFAULT_THRESHOLD
+
+
+def test_a_clip_scored_exactly_at_the_threshold_is_purged(tmp_path, silero_at):
+    silero_at(PP.DEFAULT_THRESHOLD)
+    adapter = _adapter(tmp_path, vad_engine="silero")
+    env = _clip_envelope_7()
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, env), env)
+    assert (got.state, got.pool_path) == ("purged", None)
+    assert CL.audio_bytes(str(tmp_path / "pool")) == 0
+    assert adapter.promoter.counters["clip_purged_speech"] == 1
+
+
+def test_a_clip_scored_just_under_the_threshold_is_stored(tmp_path, silero_at):
+    silero_at(PP.DEFAULT_THRESHOLD - 0.001)
+    adapter = _adapter(tmp_path, vad_engine="silero")
+    env = _clip_envelope_7()
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, env), env)
+    assert (got.state, got.pool_path) == ("promoted", "clips/unanchored/nyquist/"
+                                          "nyquist-00002a9f13c0-0000000007.wav")
+    assert adapter.promoter.counters["clip_promoted"] == 1
+
+
+def test_auto_without_silero_refuses_clips_instead_of_falling_back(tmp_path, clipfw,
+                                                                    monkeypatch):
+    monkeypatch.setenv("HEAR_SILERO_VAD_MODEL", str(tmp_path / "no-such-model.onnx"))
+    clip = FwClip(clipfw, 240479162, _noise_clip())
+    adapter = _adapter(tmp_path, vad_engine="auto")
+    with box2_server(adapter) as addr:
+        status, body = clip.init(addr)
+    assert (status, body["code"]) == (503, "speech_check_unavailable")
+    assert adapter.privacy_health()["speech_check"]["error"] == (
+        "BatchPromotionError: auto resolved to band_energy_fallback_v1, not Silero")
+    assert _files(tmp_path / "raw") == []
+
+
+def test_auto_with_silero_accepts_clips(tmp_path, clipfw, silero_at):
+    silero_at(0.0)
+    clip = FwClip(clipfw, 240479162, _noise_clip())
+    adapter = _adapter(tmp_path, vad_engine="auto")
+    with box2_server(adapter) as addr:
+        assert clip.init(addr)[0] == 201
+    assert adapter.privacy_health()["speech_check"]["engine"] == \
+        "silero_vad_onnx_injected_session"
+
+
+# --------------------------------------------------------------- tools/hear_node_token.py
+
+sys.path.insert(0, str(ROOT / "tools"))
+import hear_node_token as NT  # noqa: E402
+
+
+def _run_tool(tmp_path, *args, stdin=""):
+    return subprocess.run([sys.executable, str(ROOT / "tools" / "hear_node_token.py"),
+                           "--store", str(tmp_path / "store"), *args],
+                          input=stdin, capture_output=True, text=True, timeout=60)
+
+
+def test_issue_stores_a_token_and_never_prints_it(tmp_path):
+    got = _run_tool(tmp_path, "issue", "nyquist")
+    assert got.returncode == 0, got.stderr
+    token = NT.read_store("nyquist", str(tmp_path / "store"))["HEAR_PUSH_TOKEN"]
+    assert len(token) == 43
+    assert token not in got.stdout + got.stderr
+    assert got.stdout == ""
+    if os.name == "posix":
+        assert (tmp_path / "store" / "nyquist").stat().st_mode & 0o777 == 0o600
+        assert (tmp_path / "store").stat().st_mode & 0o777 == 0o700
+
+
+def test_issue_refuses_to_replace_a_token_without_rotate(tmp_path):
+    assert _run_tool(tmp_path, "issue", "nyquist").returncode == 0
+    before = NT.read_store("nyquist", str(tmp_path / "store"))["HEAR_PUSH_TOKEN"]
+    again = _run_tool(tmp_path, "issue", "nyquist")
+    assert again.returncode == 2
+    assert "already has a push token" in again.stderr
+    assert NT.read_store("nyquist", str(tmp_path / "store"))["HEAR_PUSH_TOKEN"] == before
+    rotated = _run_tool(tmp_path, "issue", "nyquist", "--rotate")
+    assert rotated.returncode == 0
+    assert NT.read_store("nyquist", str(tmp_path / "store"))["HEAR_PUSH_TOKEN"] != before
+
+
+def test_the_credentials_file_it_builds_is_what_the_receiver_enforces(tmp_path, spoolfw):
+    store = str(tmp_path / "store")
+    for node in ("nyquist", "kasami"):
+        NT.issue(node, store=store)
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"credentials": [{
+        "principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
+        "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
+        "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}]}), encoding="utf-8")
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep", str(old),
+                    "--shared-key-id", "ingest-api-key",
+                    "--supersede", "nyquist", "nyquist", "kasami")
+    assert got.returncode == 0, got.stderr
+    nyq = NT.read_store("nyquist", store)["HEAR_PUSH_TOKEN"]
+    kas = NT.read_store("kasami", store)["HEAR_PUSH_TOKEN"]
+    assert nyq not in got.stdout and kas not in got.stdout
+    path = tmp_path / "credentials.json"
+    path.write_text(got.stdout, encoding="utf-8")
+    creds = HR.BatchCredentialStore.from_file(str(path))
+    assert creds.authenticate("Bearer " + TOKEN).legacy_shared is True
+    assert creds.enrolled_devices == frozenset({"nyquist", "kasami"})
+    assert creds.shared_retired_for == frozenset({"nyquist"})
+    durable = HR.make_durable_store("sqlite", str(tmp_path / "rx.sqlite3"))
+    adapter = HR.BatchIngestAdapter(durable, creds, raw_root=str(tmp_path / "raw"),
+                                    pool_root=str(tmp_path / "pool"), adapter_version="test",
+                                    vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        shared = _post_batch_as(addr, raw, key, spoolfw, TOKEN)
+        other = _post_batch_as(addr, raw, key, spoolfw, kas)
+        own = _post_batch_as(addr, raw, key, spoolfw, nyq)
+    assert (shared[0], shared[1]["code"]) == (403, "credential_superseded")
+    assert (other[0], other[1]["code"]) == (422, "device_identity_mismatch")
+    assert own[0] == 200
+
+
+def test_the_credentials_tool_leaves_the_shared_token_valid_without_supersede(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "nyquist")
+    assert got.returncode == 0, got.stderr
+    assert [r["supersedes_shared"] for r in json.loads(got.stdout)["credentials"]] == [False]
+    refused = _run_tool(tmp_path, "credentials", "--site", SITE, "--supersede", "kasami",
+                        "nyquist")
+    assert (refused.returncode, refused.stdout) == (2, "")
+    assert "--supersede names kasami, which this file gives no token" in refused.stderr
+
+
+def test_lambda_map_is_hashes_to_node_ids(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "lambda-map", "nyquist")
+    assert got.returncode == 0, got.stderr
+    token = NT.read_store("nyquist", store)["HEAR_PUSH_TOKEN"]
+    assert json.loads(got.stdout) == {hashlib.sha256(token.encode()).hexdigest(): "nyquist"}
+    assert token not in got.stdout
+
+
+def _health(enrolled, last):
+    return {"credentials": {"enrolled_devices": enrolled, "last_use": last,
+                            "shared_devices_on_record": [],
+                            "still_on_shared": sorted(k for k, v in last.items()
+                                                      if v["credential"] == "shared")}}
+
+
+def test_check_says_not_yet_while_a_node_still_uses_the_shared_token(tmp_path):
+    health = _health(["nyquist"], {"nyquist": {"credential": "device", "at": "t"},
+                                   "kasami": {"credential": "shared", "at": "t"}})
+    got = _run_tool(tmp_path, "check", "nyquist", stdin=json.dumps(health))
+    assert got.returncode == 1
+    assert got.stdout == ("not yet: kasami still writes with the shared token and is not in "
+                          "this list\n")
+
+
+def test_check_says_ok_once_every_node_uses_its_own(tmp_path):
+    health = _health(["nyquist", "kasami"], {"nyquist": {"credential": "device", "at": "t"},
+                                             "kasami": {"credential": "device", "at": "t"}})
+    got = _run_tool(tmp_path, "check", "nyquist", "kasami", stdin=json.dumps(health))
+    assert got.returncode == 0
+    assert got.stdout.startswith("ok: every listed node writes with its own token")
+
+
+@pytest.fixture(scope="module")
+def provlib():
+    hdr = ROOT / "firmware" / "lib" / "hear_platform" / "src" / "hear_prov_line.h"
+    lib = _build("prov", '#include "%s"\n' % hdr + "const char *w_parse(const char *l, "
+                 "hear_prov_t *p){return hear_prov_parse(l, p);}\n")
+    lib.w_parse.restype = ctypes.c_char_p
+    return lib
+
+
+class _Prov(ctypes.Structure):
+    _fields_ = [("node", ctypes.c_char * 24), ("cls", ctypes.c_char * 24), ("n", ctypes.c_int),
+                ("ssid", (ctypes.c_char * 33) * 8), ("psk", (ctypes.c_char * 65) * 8),
+                ("ap_pass", ctypes.c_char * 65), ("push_host", ctypes.c_char * 96),
+                ("push_token", ctypes.c_char * 129), ("admin_token", ctypes.c_char * 129)]
+
+
+def test_the_usb_record_carries_the_stored_tokens_as_the_firmware_parses_them(tmp_path, provlib):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    line = NT.usb_line("nyquist", "xiao-s3-pps", [("home", "password1")], store=store,
+                       push_host="api.example.test")
+    values = NT.read_store("nyquist", store)
+    p = _Prov()
+    assert provlib.w_parse(line.encode(), ctypes.byref(p)) is None
+    assert (p.node, p.push_host) == (b"nyquist", b"api.example.test")
+    assert p.push_token.decode() == values["HEAR_PUSH_TOKEN"]
+    assert p.admin_token.decode() == values["HEAR_ADMIN_TOKEN"]
+    assert p.ap_pass.decode() == values["HEAR_AP_PASS"]
+    # A second record reuses the stored admin token and AP password rather than minting new ones.
+    NT.usb_line("nyquist", "xiao-s3-pps", [("home", "password1")], store=store)
+    assert NT.read_store("nyquist", store) == values
+
+
+class _FakeNode:
+    """The node's HTTP as docs/hear-node-push-tokens.md specifies it; records every request."""
+
+    def __init__(self, caps, answer_sha=None):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        fake = self
+        self.requests = []
+        self.caps, self.answer_sha = caps, answer_sha
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, code, doc):
+                body = json.dumps(doc).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                fake.requests.append(("GET", self.path, None, None))
+                self._json(200, {"node": "nyquist", "fw": "test", "caps": fake.caps})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                fake.requests.append(("POST", self.path, self.headers.get("X-Hear-Auth"), body))
+                token = bytes.fromhex(body.split(b" ")[0].split(b"=")[1].decode())
+                sha = fake.answer_sha or hashlib.sha256(token).hexdigest()
+                self._json(200, {"push": {"src": "nvs", "sha256": sha}})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return "%s:%d" % self.server.server_address
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_net_set_refuses_firmware_without_the_route_and_sends_nothing(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    node = _FakeNode(caps=[])
+    with node as host:
+        with pytest.raises(NT.TokenError, match="does not advertise prov_push_token_v1"):
+            NT.set_over_net("nyquist", host, admin_token="adm", store=store)
+    assert [r[0] for r in node.requests] == ["GET"]
+
+
+def test_net_set_posts_the_token_once_and_checks_the_nodes_hash(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    token = NT.read_store("nyquist", store)["HEAR_PUSH_TOKEN"]
+    node = _FakeNode(caps=["prov_push_token_v1"])
+    with node as host:
+        got = NT.set_over_net("nyquist", host, admin_token="adm", store=store)
+    assert got == hashlib.sha256(token.encode()).hexdigest()
+    assert [(r[0], r[1], r[2]) for r in node.requests] == [
+        ("GET", "/status", None), ("POST", "/prov/push-token", "adm")]
+    assert node.requests[1][3] == NT.net_body(token)
+    line = "ptoken=" + token.encode().hex()
+    assert node.requests[1][3] == ("%s crc=%08x" % (line, zlib.crc32(line.encode()))).encode()
+
+
+def test_net_set_fails_when_the_node_stored_something_else(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    with _FakeNode(caps=["prov_push_token_v1"], answer_sha="0" * 64) as host:
+        with pytest.raises(NT.TokenError, match="stored a token whose sha256 is not this store's"):
+            NT.set_over_net("nyquist", host, admin_token="adm", store=store)
+
+
+def test_canonical_items_under_the_shared_token_may_name_only_the_frames_node(tmp_path, spoolfw):
+    from hear.ingest import envelope as EV
+    frame = json.loads((ROOT / "contracts" / "fixtures" / "hear.ingest.batch.v1"
+                        / "item-identity-mismatch.json").read_text(encoding="utf-8"))
+    frame.pop("credential", None)
+    for item, device in zip(frame["messages"], ("nyquist", "kasami")):
+        item["site_id"], item["device_id"] = SITE, device
+        item["event_id"] = EV.derive_event_id(item)
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, json.dumps(frame).encode(), "canon.1", spoolfw,
+                                         TOKEN)
+    assert status == 200, receipt
+    assert [(r["status"], r["reasons"]) for r in receipt["results"]] == [
+        ("accepted", []), ("refused", ["item_identity_mismatch"])]
+    assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")]
+
+
+def _canonical_frame(frame_device, item_devices):
+    from hear.ingest import envelope as EV
+    frame = json.loads((ROOT / "contracts" / "fixtures" / "hear.ingest.batch.v1"
+                        / "item-identity-mismatch.json").read_text(encoding="utf-8"))
+    frame.pop("credential", None)
+    frame["device_id"] = frame_device
+    for item, device in zip(frame["messages"], item_devices):
+        item["site_id"], item["device_id"] = SITE, device
+        item["event_id"] = EV.derive_event_id(item)
+    return frame
+
+
+@pytest.mark.parametrize("frame_device", ["", "   ", 7, None])
+def test_the_shared_token_with_no_frame_device_is_refused_not_left_unbound(tmp_path, spoolfw,
+                                                                         frame_device):
+    # Unbound, the shared token used to fall through to site scope and write items as any
+    # device, a superseded one included (200, both items accepted as kasami).
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    frame = _canonical_frame(frame_device, ("kasami", "kasami"))
+    with box2_server(adapter) as addr:
+        status, body = _post_batch_as(addr, json.dumps(frame).encode(), "canon.2", spoolfw,
+                                      TOKEN)
+    assert (status, body["code"]) == (422, "device_id_required")
+    assert _stored_events(adapter) == []
+
+
+def test_the_shared_token_naming_its_frame_device_still_writes(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    frame = _canonical_frame("nyquist", ("nyquist", "nyquist"))
+    with box2_server(adapter) as addr:
+        status, receipt = _post_batch_as(addr, json.dumps(frame).encode(), "canon.3", spoolfw,
+                                         TOKEN)
+    assert status == 200, receipt
+    assert [r["status"] for r in receipt["results"]] == ["accepted", "accepted"]
+    assert _stored_events(adapter) == [("nyquist", "fleet:hear-node")] * 2
+
+
+def test_the_ledger_remembers_shared_writers_across_a_restart(tmp_path, spoolfw):
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        assert _post_batch_as(addr, raw, key, spoolfw, TOKEN)[0] == 200
+    restarted = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN})
+    health = restarted.credentials_health()
+    assert (health["last_use"], health["shared_devices_on_record"]) == ({}, ["nyquist"])
+
+
+def test_check_refuses_while_a_silent_node_is_on_record_with_the_shared_token(tmp_path):
+    health = _health(["kasami"], {"kasami": {"credential": "device", "at": "t"}})
+    health["credentials"]["shared_devices_on_record"] = ["nyquist"]
+    got = _run_tool(tmp_path, "check", "kasami", stdin=json.dumps(health))
+    assert got.returncode == 1
+    assert got.stdout == ("not yet: nyquist has written with the shared token (ledger) and is "
+                          "not in this list\n")
+
+
+def _live_credentials(tmp_path):
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"credentials": [
+        {"principal_id": "fleet:hear-node", "site_id": SITE, "scope": "site",
+         "permissions": ["ingest:write", "clip:write"], "key_id": "ingest-api-key",
+         "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()},
+        {"principal_id": "gateway:box2", "site_id": SITE, "scope": "site",
+         "permissions": ["ingest:write"], "key_id": "gateway-box2",
+         "token_sha256": "c" * 64}]}), encoding="utf-8")
+    return old
+
+
+def test_keep_marks_only_the_named_fleet_key_and_keeps_a_gateway_credential(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep",
+                    str(_live_credentials(tmp_path)), "--shared-key-id", "ingest-api-key",
+                    "nyquist")
+    assert got.returncode == 0, got.stderr
+    rows = json.loads(got.stdout)["credentials"]
+    assert [(r["principal_id"], r["scope"], r.get("legacy_shared", False)) for r in rows] == [
+        ("fleet:hear-node", "site", True), ("gateway:box2", "site", False),
+        ("node:nyquist", "device", False)]
+
+
+def test_keep_refuses_a_shared_key_id_that_is_not_there(tmp_path):
+    store = str(tmp_path / "store")
+    NT.issue("nyquist", store=store)
+    got = _run_tool(tmp_path, "credentials", "--site", SITE, "--keep",
+                    str(_live_credentials(tmp_path)), "--shared-key-id", "nope", "nyquist")
+    assert (got.returncode, got.stdout) == (2, "")
+    assert "holds no credential with key_id nope" in got.stderr
+
+
+def test_healthz_reads_the_shared_writer_record_at_most_once_a_minute(tmp_path, spoolfw):
+    now = [1000.0]
+    adapter = _node_adapter(tmp_path, nodes={"kasami": KAS_TOKEN}, health_clock=lambda: now[0])
+    real = adapter.durable_store.batch_devices_for_principals
+    reads = []
+
+    def recording(principals):
+        reads.append(list(principals))
+        return real(principals)
+
+    adapter.durable_store.batch_devices_for_principals = recording
+    assert adapter.credentials_health()["shared_devices_on_record"] == []
+    raw, key = _fw_batch(spoolfw)
+    with box2_server(adapter) as addr:
+        assert _post_batch_as(addr, raw, key, spoolfw, TOKEN)[0] == 200
+    now[0] = 1059.0
+    assert adapter.credentials_health()["shared_devices_on_record"] == []
+    now[0] = 1060.0
+    assert adapter.credentials_health()["shared_devices_on_record"] == ["nyquist"]
+    assert reads == [["fleet:hear-node"], ["fleet:hear-node"]]
+
+
+def test_the_shared_writer_query_is_served_from_an_index(tmp_path):
+    store = HR.SqliteDurableRecordStore(str(tmp_path / "rx.sqlite3"))
+    con = sqlite3.connect(store.path)
+    try:
+        plan = " ".join(r[-1] for r in con.execute(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT device_id FROM batch_events "
+            "WHERE principal_id IN (?) ORDER BY device_id", ("fleet:hear-node",)))
+    finally:
+        con.close()
+    assert "COVERING INDEX batch_events_principal_device" in plan

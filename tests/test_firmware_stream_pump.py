@@ -108,10 +108,16 @@ def test_the_pump_can_only_append_while_a_handler_holds_the_card():
         todo += [c for c in re.findall(r"\b(\w+)\s*\(", fns[f]) if c in fns and c != f]
     touching = {f for f in seen if re.search(r"\bSD\.|\bcsv_open\(|\bsd_cache_|"
                                              r"\bclip_remove\(|\bclip_rescan\(", fns[f])}
-    assert touching == {"scene_emit", "csv_open", "sd_cache_prune", "sd_cache_add",
+    # scene_emit() itself only queues (tests/test_firmware_scene_queue.py runs that); the card write
+    # is still reachable from the pump through the queue's two fallbacks -- no PSRAM for the queue,
+    # or a buffer that filled inside a long handler -- and keeps the old handler guard there.
+    assert touching == {"scene_write_row", "csv_open", "sd_cache_prune", "sd_cache_add",
                         "sd_cache_above_target", "clip_remove", "clip_rescan"}, (
         "card access reachable from the pump changed: %s" % sorted(touching))
-    b = fns["scene_emit"]
+    # ...and only through the queue: scene_emit() itself never reaches the card write.
+    callers = {f for f in seen if re.search(r"\bscene_write_row\s*\(", fns[f]) and f != "scene_write_row"}
+    assert callers == {"scene_queue_row", "scene_rows_write"}, sorted(callers)
+    b = fns["scene_write_row"]
     g = b.index("if ((strcmp(day, cur_day) != 0 || !scenef) && !sd_streaming)")
     guarded = _block(b, g)
     for call in ("sd_cache_prune(", "csv_open(", "scenef.close()"):

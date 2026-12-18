@@ -226,7 +226,7 @@ clips.
 ### 6.1 Is the ring retrievable at all
 
 ```sh
-curl -s "http://<gold-ip>/audio"
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://<gold-ip>/audio"
 ```
 
 | Field | Pass | Reading |
@@ -248,7 +248,7 @@ ring the guard is about 3 s and roughly 6 s is addressable. Ask for `dur` inside
 ### 6.2 Fetch and inspect real PCM
 
 ```sh
-curl -sD headers.txt "http://<gold-ip>/audio?from=<from_utc_us>&dur=<within the guard>" -o gold-audio.wav
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -sD headers.txt "http://<gold-ip>/audio?from=<from_utc_us>&dur=<within the guard>" -o gold-audio.wav
 ```
 
 | Check | Pass |

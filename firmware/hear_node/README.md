@@ -132,6 +132,15 @@ it from one latched boolean and a growing sigma: `state` is one of `LOCKED`, `HO
 `boot_epoch_us`, `boot_id`, and `discontinuity_flags` say how old the anchor is, which boot wrote
 the row, and whether the node is still settling from boot or another discontinuity.
 
+Every pushed heartbeat and event (and so every spooled record) carries the same `time` object
+plus the clock context beside the stamp, appended so the deployed receiver takes it unchanged:
+`domain` (`gps_pps` when anchored to a PPS edge, `monotonic` when not -- the ingest schema's clock
+tiers), `holdover_s` (whole seconds free-running on the crystal, 0 while `LOCKED`, null with no
+anchor), `fix` and `sats`, and `sigma_source` with `sigma_terms_ns` `{anchor, drift}`, which add up
+to `sync_sigma_ns`. The anchor term is the GPS module's **measured** tAcc when that exceeds the
+25 us PPS envelope (`sigma_source: gps_tacc`), else the envelope (`pps_envelope`); with tAcc at
+the 21-38 ns every node has shown so far, `sync_sigma_ns` is unchanged (`clock_sigma.h`).
+
 `/status selftest.mic` remains the legacy compatibility field (`ok` / `silent` / `saturated`),
 but it is no longer where quiet audio gets collapsed into hardware failure. The explicit fields
 are `selftest.mic_state` (`capture-failure`, `stuck`, `floating`, `quiet`, `saturated`,
@@ -163,6 +172,34 @@ it. Everything below is fetchable over the same link with `/sd?file=/dets.csv&ta
 | `clips/*.wav` | one per detection, budgeted | 4 s of raw PCM around the trigger |
 | `spool/seg-*.spl`, `spool/ack-*.state` | on `clip_written` / `detection_batch_ready`, drained every ≤30 s or 8 records | the device-side HTTPS uplink spool: framed event records, plus the dual-slot acknowledgement watermark for `POST /v1/ingest/batches` |
 | `gate.cfg` | when `POST /gate?...&persist=1` is used | one line: the gate floor to restore at boot |
+
+`/status spool.backlog` is the number of spooled records above the acknowledged watermark,
+**recomputed from the segment list** at every scan and after every accepted batch
+(`spool_recount`), never carried down by subtraction: the running count once undercounted
+(nyquist 2026-12-16: a batch declared `backlog=3` while carrying 8) and, clamped to 0, stopped the
+pump with records still on the card. `acked_seq`, `next_seq`, `oldest_seq` and `segments` sit
+beside it, so `next_seq - 1 - acked_seq` is checkable against `backlog` from outside the node.
+
+Every push exchange (heartbeat/event, spool batch, clip request) runs on its own FreeRTOS task
+(`hear_net`, core 0, 12 KiB stack in PSRAM; no PSRAM means no task and inline exchanges) while `loop()` keeps draining the microphone. Before this,
+connect + TLS handshake + write blocked the audio core and every node lost 0.25-0.5 s of audio per
+10 s heartbeat. `/status push_net` reports, per kind (`hb`, `spool`, `clip`), the last and worst
+`connect_ms` / `write_ms` / `reply_ms`, the longest exchange (`park_max`) and `drop_samples` lost
+while exchanges ran, plus the task's spare stack (`stack_free`), exchanges run inline because the
+task could not be created (`inline`), and exchanges that outlived the 60 s limit (`wedged`).
+
+The routine card writes also run on that task now:
+- the 30 s health tick's card work (free-space walk, scene close, prune, the `health.csv` append);
+- the scene rows;
+- the detection flush.
+
+`scene_emit()` runs inside the audio pump, so it only queues its row in PSRAM, and `loop()` hands the queue to the task.
+
+Before this change, nyquist lost 1-2 seconds of audio in every 30 s health interval, with pushes already off the audio path. `/status sd_jobs` reports, per kind (`scene`, `tick`, `health`, `dets`):
+- the last and worst job time (`ms`, `max_ms`);
+- `drop_samples` lost while jobs of that kind ran.
+
+`sd_jobs` also reports `inline` and the scene queue: rows waiting, the most ever waiting, buffers written in place because they filled inside a long handler (`direct`), and rows dropped because a buffer filled while a card job ran (`drop`).
 
 ⚠️**Three headers changed in this build**, so the first boot after flashing rolls `dets.csv`,
 `health.csv` and `scene.csv` aside to their `-prev.csv` names. `csv_open` does `SD.remove(prev)`
@@ -499,6 +536,16 @@ the 32-bit sample counter wraps (every 74.6 h at 16 kHz), so `(sequence, sample)
 chronological across boots and within a long one. A `dets.csv` row can therefore name a clip that has since been evicted; the drain
 books that as `evicted_before_fetch`.
 
+**No clip stays on the card past 24 h.** `clip_expiry_tick()` (decision in `clip_expiry.h`) deletes
+`/clips/*.wav` whose detection time is 24 h or more behind the node's own UTC. A clip's time is the
+`utc_us` of the `dets.csv` / `dets-prev.csv` row that names it (columns found by name in each file's
+header); clips of the running boot (its random tag in the name) need no row while uptime is under
+24 h. Nothing is deleted until the node's clock is GPS-anchored (`holdover` or `locked`); after that a
+clip with no dated row counts as expired. Bounded per loop pass: 2 KiB of CSV read or at most 2
+deletions; one sweep every 10 min. Nothing outside `/clips`, and nothing there that is not `.wav`, is
+touched. `/status` `clips.expired`, `clips.expired_unknown` (deleted with no known time) and
+`clips.expiry` (`wait_time`, `reading`, `deciding`, `idle`).
+
 ### Exhaustion is visible, and a full card does not read as a quiet period
 
 `clip_written` advances **only** after the full 480 044 B has landed. Every refusal has its own
@@ -748,7 +795,7 @@ wrong image back. Builds made without PSRAM expectations skip the check entirely
     # ⚠️use flash.py: it picks this node's FQBN. The line below is the class default (octal).
     arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PSRAM=opi \
       --output-dir .otabuild/out firmware/hear_node
-    curl -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@.otabuild/out/hear_node.ino.bin http://<ip>/update
 
 `/ota` shows the running partition, the boot counter, and whether this image has been accepted.
 
@@ -855,11 +902,24 @@ stalled loop.
 
 ## Reaching it without the cable
 
+⚠️**Every route except `/`, `GET /status` and `GET /gate` needs the node's admin token** in the
+header `X-Hear-Auth: <token>` (never `?token=`; the node ignores it). The check is one middleware in
+front of every handler, default-deny (`hear_auth.h`), so a new route is protected unless it is
+added to `hear_open_routes[]`. Without the token `/status` reports `"pos":null` and an empty
+`net.bssid`. A node with no admin token takes a tokenless `POST /update` only from a client joined
+to its own fallback AP; its AP password is printed on USB serial, never in `/log`.
+
+    curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" 'http://<node>/sd?file=/dets.csv&tail=2000'
+
+`tools/hear_drain.py` and `tools/node_survey.py` read the token from `HEAR_ADMIN_TOKEN_<NODE>`
+(upper case) or `HEAR_ADMIN_TOKEN`.
+
 | | |
 |---|---|
 | `GET /log` | the boot log, from a 6 kB RAM ring |
 | `POST /reboot` | restart. POST only, so a link prefetcher cannot reboot a node by looking at it |
-| `POST /update` | firmware, `curl -F firmware=@<bin>` |
+| `POST /update` | firmware, `curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -F firmware=@<bin>` |
+| `POST /prov/push-token` | replace only the push token: body `ptoken=<hex> crc=<8 hex>` (`tools/hear_node_token.py set --net`); NVS `ptoken` only, no reboot; answers the token's sha256, never the token. 409 with a compiled-in push token or no NVS record. USB: `PROV SET ptoken=<hex> crc=<8 hex>` -> `PROV OK ptoken sha256=<64 hex>` |
 | `GET /sd?file=/scene.csv&tail=N` | any file off the card |
 | `GET /audio` | what the PSRAM ring currently holds, as JSON |
 | `GET /audio?from=<utc_us>&dur=<s>` | that window of raw PCM as a WAV |
@@ -869,9 +929,8 @@ stalled loop.
 Every diagnosis worth having so far — the 230400-baud UBX scan, the driven-vs-floating pin probes,
 the I²C scan — came out of the boot log, which used to exist only on USB. It survives the cable now.
 
-⚠️**`/log` does not print the network name.** It says `network 1/3`. These endpoints are
-unauthenticated and the node is meant to sit outdoors; handing the SSID to anyone who can reach
-port 80 is not a trade worth making for a line of log.
+⚠️**`/log` does not print the network name or the AP password.** It says `network 1/3`. `/log`
+needs the token now, but a log is copied around; secrets do not belong in it.
 
 ⚠️**The failback will not revert a proven image.** Carrying the node out of WiFi range means no
 join, never healthy, reboot at 90 s — three of those and the old logic would have rolled back

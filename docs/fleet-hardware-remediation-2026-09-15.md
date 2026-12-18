@@ -121,7 +121,7 @@ NVS untouched.
 ```bash
 curl -s http://172.16.100.82/status | python3 -m json.tool | \
   grep -E '"node"|"fw"|"psram"|"psram_min"|"heap_min"|"loop_max_ms"|"span_s"'
-curl -s http://172.16.100.82/audio          # must report ring:true, addressable:true
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.82/audio          # must report ring:true, addressable:true
 ```
 
 | check | pass condition | today's value |
@@ -270,9 +270,9 @@ in-RAM detection ring; the SD card survives. Mach is also *currently losing clip
 `clips.budget_left_clips 0`, `evicted 49`, `skip_ring 96`.
 
 ```bash
-curl -s "http://172.16.100.116/detections" -o mach_detections_preflash.json
-curl -s "http://172.16.100.116/audio"      # read the window, then fetch inside it:
-curl -s "http://172.16.100.116/audio?from=<from_utc_us+3000000>&dur=10" -o mach_raw_preflash.wav
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://172.16.100.116/detections" -o mach_detections_preflash.json
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://172.16.100.116/audio"      # read the window, then fetch inside it:
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://172.16.100.116/audio?from=<from_utc_us+3000000>&dur=10" -o mach_raw_preflash.wav
 kubectl -n dama create job --from=cronjob/hear-drain hear-drain-preflash-mach   # ⚠️ see below
 ```
 
@@ -385,9 +385,9 @@ is waveform-level confirmation, which needs the PSRAM ring (R1).
 
 ```bash
 curl -s http://172.16.100.82/status | python3 -m json.tool | grep -E 'mic_state|mic_stats|span_s'
-curl -s http://172.16.100.82/audio                                   # ring:true, addressable:true
-FROM=$(curl -s http://172.16.100.82/audio | python3 -c "import json,sys;print(json.load(sys.stdin)['from_utc_us']+3000000)")
-curl -s "http://172.16.100.82/audio?from=$FROM&dur=1" -o gold_audio.wav
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.82/audio                                   # ring:true, addressable:true
+FROM=$(curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s http://172.16.100.82/audio | python3 -c "import json,sys;print(json.load(sys.stdin)['from_utc_us']+3000000)")
+curl -H "X-Hear-Auth: $HEAR_ADMIN_TOKEN" -s "http://172.16.100.82/audio?from=$FROM&dur=1" -o gold_audio.wav
 python3 - <<'PY'
 import struct, statistics
 b = open('gold_audio.wav','rb').read(); s = struct.unpack('<%dh' % ((len(b)-44)//2), b[44:len(b)-((len(b)-44)%2)])

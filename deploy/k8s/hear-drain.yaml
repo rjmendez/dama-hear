@@ -154,6 +154,12 @@ spec:
                     --pool /pool/corpus/clips \
                     --receipt-clean \
                     --audit-log /pool/corpus/clips/vad_purge.jsonl
+              # The nodes refuse /detections, /sd, /ls and /audio without their admin token
+              # (X-Hear-Auth header). hear_drain.py reads HEAR_ADMIN_TOKEN_<NODE> or
+              # HEAR_ADMIN_TOKEN from this Secret; a node with neither answers 401 and the run
+              # reports it. Create it out of band; values never go in this file.
+              envFrom:
+                - secretRef: { name: hear-node-admin, optional: true }
               volumeMounts:
                 - { name: code, mountPath: /app/hear/__init__.py,  subPath: hear__init__.py }
                 - { name: code, mountPath: /app/hear/wire.py,      subPath: hear_wire.py }

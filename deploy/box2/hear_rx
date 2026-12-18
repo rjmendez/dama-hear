@@ -14,6 +14,18 @@
 # Caps: address space (limits -v), peak RSS self-exit (--max-rss-mb, the supervisor restarts it), audio bytes
 # (--audio-cap-bytes), and the ZFS quota of the state dataset (start refuses a dataset without one, or one
 # with snapshots or auto-snapshot enabled: a snapshot would keep audio the sweep deleted).
+# Ledger (rx.sqlite3): each table keeps its newest N rows by insertion order, pruned hourly; no
+# clock is consulted. N is sized from box2's measured inflow (2026-12-16 16:24-22:46Z: 5227 batch
+# events, 820/h mean incl. spool drains, 3584/h peak hour; 710 receipts; 0 refusals; 0 durable
+# records; 16.4 MB, ~3.1 KB per event with its outbox, promotion and receipt share):
+#   batch_events 200000   = 81 h at 3x the mean (72 h at 3x needs 177120); ~620 MB
+#   batch_receipts 30000  = 30 h at the peak-hour receipt rate (498/h) x2; 72 h at 3x mean = 24000
+#   batch_refusals 20000, durable_records 50000: none measured; bounded so a burst cannot fill
+#   the 2 G quota (hear_rx_install.sh) beside the 256 MB audio cap.
+# Credentials: one row per node (scope device, bound to its device_id) plus, during the migration,
+# the old fleet token marked legacy_shared. That one is accepted only for nodes without their own
+# token; `sysrc hear_rx_shared_credential=refuse` retires it once /healthz credentials.still_on_shared
+# is empty (tools/hear_node_token.py check). docs/hear-node-push-tokens.md has the rollout.
 # Unprivileged user, core dumps off, umask 077, niced, own CPU set. Disabled unless hear_rx_enable=YES.
 
 . /etc/rc.subr
@@ -33,6 +45,7 @@ load_rc_config $name
 : ${hear_rx_state:=/var/db/hear_rx}
 : ${hear_rx_dataset:=zroot/hear_rx}
 : ${hear_rx_credentials:=/usr/local/etc/hear_rx/credentials.json}   # sha256 of the token only
+: ${hear_rx_shared_credential:=accept}                  # legacy_shared row: accept|refuse (see below)
 : ${hear_rx_service_user:=hearrx}                       # rc.subr reads ${name}_user itself: not that name
 : ${hear_rx_bind:=127.0.0.1}
 : ${hear_rx_port:=5051}
@@ -41,6 +54,7 @@ load_rc_config $name
 : ${hear_rx_audio_cap_bytes:=268435456}
 : ${hear_rx_cpus:=1-7}                                  # CPU0 stays for interrupts, as bma_ml
 : ${hear_rx_niceness:=10}
+: ${hear_rx_retention_keep:=batch_events=200000,batch_receipts=30000,batch_refusals=20000,durable_records=50000}
 : ${hear_rx_run:=/var/run}
 : ${hear_rx_log:=/var/log/hear_rx/hear_rx.log}
 
@@ -69,6 +83,8 @@ hear_rx_start() {
 		return 1
 	fi
 	[ -r "$hear_rx_credentials" ] || { echo "missing $hear_rx_credentials"; return 1; }
+	case "$hear_rx_shared_credential" in accept|refuse) ;; *)
+		echo "refused: hear_rx_shared_credential=$hear_rx_shared_credential is not accept or refuse"; return 1 ;; esac
 	model="$hear_rx_model"
 	if [ "$(sha256 -q "$model" 2>/dev/null)" != "$hear_rx_model_sha256" ]; then
 		# Not a start failure: batches still flow. The receiver finds no model and refuses every clip.
@@ -94,10 +110,11 @@ hear_rx_start() {
 		--vad-engine silero --batch-audio refuse \
 		--audio-max-age-s 86100 --audio-sweep-interval-s 300 --audio-cap-bytes "$hear_rx_audio_cap_bytes" \
 		--max-rss-mb "$hear_rx_max_rss_mb" --max-handlers 16 --socket-timeout-s 30 \
-		--batch-credentials-file "$hear_rx_credentials" \
+		--batch-credentials-file "$hear_rx_credentials" --shared-credential "$hear_rx_shared_credential" \
 		--batch-raw-dir "$hear_rx_state/raw" --pool-root "$hear_rx_state/pool" \
 		--durable-store sqlite --durable-db "$hear_rx_state/rx.sqlite3" --durable-replay-interval-s 0 \
-		--durable-prune-interval-s 3600 --durable-retention-days 14
+		--durable-prune-interval-s 3600 --durable-retention-days 14 \
+		--retention-keep "$hear_rx_retention_keep"
 }
 
 hear_rx_stop() {
