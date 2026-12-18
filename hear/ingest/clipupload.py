@@ -251,9 +251,21 @@ def terminal_state_for_verdict(verdict: str) -> str:
     return VERDICT_TERMINAL_STATE.get(verdict, STATE_PURGED)
 
 
+#: `captured_utc_us` above this is not a time (and would overflow the float the receiver ages
+#: from): 10**18 us is about the year 33658.
+CAPTURED_UTC_US_MAX = 10 ** 18
+#: How far a capture time may sit ahead of the receiver's clock: node and receiver clock skew.
+#: A stamp further ahead is not a capture time; it is refused at init, not stored and clamped.
+CAPTURED_FUTURE_SLACK_S = 300.0
+
+
 def validate_init(body: Mapping[str, object], *,
-                  credential_device_id: Optional[str]) -> Optional[str]:
+                  credential_device_id: Optional[str],
+                  now_utc_s: Optional[float] = None) -> Optional[str]:
     """Refusal reason for an init frame, or `None` when the frame is admissible.
+
+    `now_utc_s` is the receiver's clock, used only to refuse a `captured_utc_us` further than
+    `CAPTURED_FUTURE_SLACK_S` ahead of it; None skips that one check.
 
     Field-shape only: it does not touch storage, does not decide whether the `clip_key` is
     already terminal (that needs the index), and never repairs a field.
@@ -294,6 +306,10 @@ def validate_init(body: Mapping[str, object], *,
     if "captured_utc_us" in body:
         captured = body["captured_utc_us"]
         if not isinstance(captured, int) or isinstance(captured, bool) or captured <= 0:
+            return "captured_utc_invalid"
+        if captured > CAPTURED_UTC_US_MAX:
+            return "captured_utc_invalid"
+        if now_utc_s is not None and captured > (now_utc_s + CAPTURED_FUTURE_SLACK_S) * 1e6:
             return "captured_utc_invalid"
     return None
 

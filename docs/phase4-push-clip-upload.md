@@ -62,8 +62,11 @@ request body.
 microseconds. The node sends it only when it has one. The receiver sets the stored WAV's mtime to
 it (clamped to the arrival time if it is later), and the 24 h audio expiry ages files by mtime,
 so a clip lives at most 24 h from capture rather than from arrival. Without the field the clip
-is aged from arrival. A value that is not a positive integer is refused as
-`captured_utc_invalid`. The same rule applies to clips stored from a batch with an anchored
+is aged from arrival. A value that is not a positive integer, is above 10**18, or is more than
+300 s ahead of the receiver's clock is refused at init as `captured_utc_invalid`. The capture
+time is not part of the upload's identity: a re-init with a different one is the same upload
+(200), the first capture time stored is kept, and a re-init that brings one to an upload that
+had none records it. The same rule applies to clips stored from a batch with an anchored
 `observed_at` and to clips pulled by `hear_drain.py` with an anchored detection stamp.
 
 The drain corpus (`/pool/corpus/clips` on the hear-pool PVC) has no age expiry, by design: its

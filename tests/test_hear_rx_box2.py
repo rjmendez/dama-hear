@@ -464,38 +464,80 @@ def test_twin_a_clip_uploaded_without_a_capture_time_is_aged_from_arrival(tmp_pa
     assert (got["files_deleted"], got["failed"], path.exists()) == (0, 0, True)
 
 
-def test_a_capture_time_ahead_of_arrival_cannot_make_a_clip_younger(tmp_path, clipfw):
-    before = time.time()
-    path, _ = _upload(tmp_path, clipfw, 240479172,
-                      captured_utc_us=int((before + 7 * 86400) * 1_000_000))
-    assert before <= path.stat().st_mtime <= time.time()
-
-
-def test_a_reinit_with_a_different_capture_time_is_an_idempotency_conflict(tmp_path, clipfw):
+def test_a_reinit_with_a_different_capture_time_keeps_the_first(tmp_path, clipfw):
+    """A card clip's stamp can be re-derived between attempts: that is the same upload, not a
+    conflict, and the first capture time stored is the one the clip is aged from."""
     first = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000000000000)
-    same = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000000000000)
     other = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000001000000)
     adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
     with box2_server(adapter) as addr:
         assert first.init(addr)[0] == 201
-        assert same.init(addr)[0] == 200
-        status, body = other.init(addr)
-    assert (status, body["code"]) == (409, "idempotency_conflict")
+        assert other.init(addr)[0] == 200
+        status, body = other.chunks_and_complete(addr)
+    assert (status, body["state"]) == (200, "promoted")
+    assert (tmp_path / "pool" / body["pool_path"]).stat().st_mtime == 1797000000.0
 
 
-def test_an_init_with_a_malformed_capture_time_is_refused(tmp_path, clipfw):
-    clip = FwClip(clipfw, 240479174, _noise_clip())
+def test_a_reinit_brings_a_capture_time_an_upload_did_not_have(tmp_path, clipfw):
+    first = FwClip(clipfw, 240479175, _noise_clip())
+    later = FwClip(clipfw, 240479175, _noise_clip(), captured_utc_us=1797000002000000)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        assert first.init(addr)[0] == 201
+        assert later.init(addr)[0] == 200
+        status, body = first.chunks_and_complete(addr)
+    assert (status, body["state"]) == (200, "promoted")
+    assert (tmp_path / "pool" / body["pool_path"]).stat().st_mtime == 1797000002.0
+
+
+def test_twin_a_reinit_with_different_identity_is_still_an_idempotency_conflict(tmp_path,
+                                                                                 clipfw):
+    clip = FwClip(clipfw, 240479176, _noise_clip(), captured_utc_us=1797000000000000)
     init = json.loads(clip.init_body)
     adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
     with box2_server(adapter) as addr:
-        bad = _clip_request(addr, "POST", clipfw.w_str(0).decode(), clipfw.w_str(1).decode(),
-                            json.dumps(dict(init, captured_utc_us=-5)).encode(),
-                            idem=clip.init_idem)
-        good = _clip_request(addr, "POST", clipfw.w_str(0).decode(), clipfw.w_str(1).decode(),
-                             json.dumps(dict(init, captured_utc_us=5)).encode(),
+        assert clip.init(addr)[0] == 201
+        status, body = _clip_request(addr, "POST", clipfw.w_str(0).decode(),
+                                     clipfw.w_str(1).decode(),
+                                     json.dumps(dict(init, upload_source="sd")).encode(),
+                                     idem=clip.init_idem)
+    assert (status, body["code"]) == (409, "idempotency_conflict")
+
+
+def _init_with(tmp_path, clipfw, sample, captured):
+    clip = FwClip(clipfw, sample, _noise_clip())
+    init = json.loads(clip.init_body)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        return _clip_request(addr, "POST", clipfw.w_str(0).decode(), clipfw.w_str(1).decode(),
+                             json.dumps(dict(init, captured_utc_us=captured)).encode(),
                              idem=clip.init_idem)
+
+
+def test_an_init_with_a_malformed_capture_time_is_refused(tmp_path, clipfw):
+    bad = _init_with(tmp_path / "bad", clipfw, 240479174, -5)
+    good = _init_with(tmp_path / "good", clipfw, 240479174, 5)
     assert (bad[0], bad[1]["code"]) == (422, "captured_utc_invalid")
     assert good[0] == 201
+
+
+@pytest.mark.parametrize("captured", [10 ** 18 + 1, 10 ** 400])
+def test_a_capture_time_past_any_real_time_is_refused_at_init(tmp_path, clipfw, captured):
+    status, body = _init_with(tmp_path, clipfw, 240479177, captured)
+    assert (status, body["code"]) == (422, "captured_utc_invalid")
+
+
+def test_a_capture_time_beyond_clock_skew_ahead_is_refused_at_init(tmp_path, clipfw):
+    status, body = _init_with(tmp_path, clipfw, 240479178,
+                              int((time.time() + CU.CAPTURED_FUTURE_SLACK_S + 60) * 1e6))
+    assert (status, body["code"]) == (422, "captured_utc_invalid")
+
+
+def test_twin_a_capture_time_within_clock_skew_is_accepted_and_clamped(tmp_path, clipfw):
+    before = time.time()
+    path, _ = _upload(tmp_path, clipfw, 240479179,
+                      captured_utc_us=int((before + CU.CAPTURED_FUTURE_SLACK_S - 60) * 1e6))
+    assert before <= path.stat().st_mtime <= time.time()
 
 
 def test_a_batch_clip_with_an_anchored_observed_at_is_aged_from_it(tmp_path):

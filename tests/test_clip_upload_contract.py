@@ -163,6 +163,18 @@ def test_an_init_with_a_capture_time_is_admissible():
                                 credential_device_id="gold") is None
 
 
+@pytest.mark.parametrize("captured,now,want", [
+    (CU.CAPTURED_UTC_US_MAX + 1, None, "captured_utc_invalid"),
+    (CU.CAPTURED_UTC_US_MAX, None, None),
+    (1797000000000000 + 300_000_001, 1797000000.0, "captured_utc_invalid"),
+    (1797000000000000 + 300_000_000, 1797000000.0, None),
+    (1797000000000000 + 300_000_001, None, None),
+])
+def test_init_bounds_the_capture_time(captured, now, want):
+    assert CU.validate_init(_init_body(captured_utc_us=captured), credential_device_id="gold",
+                            now_utc_s=now) == want
+
+
 def test_an_sd_node_declares_its_own_source():
     body = _init_body(upload_source="sd")
     assert CU.validate_init(body, credential_device_id="gold") is None
