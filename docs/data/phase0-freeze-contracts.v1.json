@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "70f6de89fa502ba2e48baa8296090e6c1beb08837ea9a48d0a19ac466700d8e2",
+  "baseline_hash": "fed4d86682eaa4ed21b83531ca38f9e6bc73a57376f8d9e4dbadd7c9ebdfd57f",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -490,12 +490,12 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "4d07f4f087cb1a33e13f35699ddd9a655980f6eb8161fad7a36531f4825e95b7",
+        "sha256": "53b406083b61cf999b994a3d72f6c35971c36edd159ba6903703dcf5259ad25b",
         "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "cc553d19984e938dc4f47b27e839b7d216d674b73b8f21252156c50c08a8e593",
+        "sha256": "e7b2fc78f4b1c3ab48d51a461e634f3db05b188fc48c6d3b1a431006829b2a30",
         "size_bytes": 6546
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "f3c71821409f04dc6ed6ffe64c1fb71348e10dd363755deefd4abd1d39219cd7"
+    "section_hash": "54bde860c1bc18c48fced1ace8c0d6ae905ece3be872c647f972d48cfa092415"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
