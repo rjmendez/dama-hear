@@ -520,14 +520,15 @@ class TestCardJobsRunOffTheAudioPath:
 
     def test_status_json_is_exact(self, net):
         net.sim_card(0, 12, 1)
-        buf = ctypes.create_string_buffer(560)
-        net.sim_sd_status(buf, 560, 3, 7, 1, 2)
+        buf = ctypes.create_string_buffer(704)
+        net.sim_sd_status(buf, 704, 3, 7, 1, 2)
         assert json.loads(buf.value.decode()) == {
             "inline": 0,
             "scene": {"n": 1, "fail": 0, "ms": 12, "max_ms": 12, "drop_samples": 0},
             "tick": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
             "health": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
             "dets": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
+            "clip": {"n": 0, "fail": 0, "ms": 0, "max_ms": 0, "drop_samples": 0},
             "queue": {"rows": 3, "rows_max": 7, "direct": 1, "drop": 2}}
 
     def test_the_widest_status_fits_the_buffer_status_json_gives_it(self, net):
@@ -536,8 +537,8 @@ class TestCardJobsRunOffTheAudioPath:
         buf = ctypes.create_string_buffer(cap)
         net.sim_sd_status(buf, cap, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff)
         doc = json.loads(buf.value.decode())
-        assert (doc["queue"]["drop"], doc["dets"]["max_ms"], doc["inline"]) == (
-            4294967295, 4294967295, 4294967295)
+        assert (doc["queue"]["drop"], doc["dets"]["max_ms"], doc["clip"]["drop_samples"],
+                doc["inline"]) == (4294967295, 4294967295, 4294967295, 4294967295)
 
     def test_twin_a_buffer_too_small_says_null_rather_than_cut_json(self, net):
         net.sim_sd_stats_max()
