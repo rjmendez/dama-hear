@@ -227,14 +227,15 @@ class Node:
         self.lib.sim_q_add(name.encode(), len(wav))
 
     def run(self, start_ms=0, max_passes=64):
-        """loop() passes, 500 ms apart, until the upload in flight ends."""
+        """loop() passes, 500 ms apart, until the upload in flight ends (asserted)."""
         ms = start_ms
         for _ in range(max_passes):
             self.lib.sim_pump(ms)
             ms += 500
             if not self.lib.sim_busy():
-                return ms
-        raise AssertionError("upload still in flight after %d passes" % max_passes)
+                break
+        assert self.lib.sim_busy() == 0, "upload still in flight after %d passes" % max_passes
+        return ms
 
     def stats(self):
         return {k: self.lib.sim_stat(i) for i, k in enumerate(STATS)}
