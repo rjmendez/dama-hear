@@ -66,6 +66,12 @@ is aged from arrival. A value that is not a positive integer is refused as
 `captured_utc_invalid`. The same rule applies to clips stored from a batch with an anchored
 `observed_at` and to clips pulled by `hear_drain.py` with an anchored detection stamp.
 
+The drain corpus (`/pool/corpus/clips` on the hear-pool PVC) has no age expiry, by design: its
+clips have passed the speech check and are the labelled training data hear-annotate serves. The
+24 h maximum applies to review recordings of unlabelled detections, and the voice purge removes
+anything with voice. Dating drained clips from capture keeps their mtime truthful there; nothing
+sweeps them by age.
+
 `upload_id` is the existing `hear.clips.clip_key(node, boot, sample)`, not a hash of the audio
 bytes. `Idempotency-Key` for init is derived from `(device_id, upload_id)`, so retries converge
 on the same open upload.
