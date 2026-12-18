@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 518111 B serialised; 518376 B of annotations against a 262144 B cap.
+# apply-mode server: 519558 B serialised; 519823 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '9c27ddf'
-    dama-hear/source-sha256: 'f0ec04db643f0011f2d44c7a41a323b40dc2f82b7fb47125aea0e538c27ec550'
+    dama-hear/commit: '49f4521'
+    dama-hear/source-sha256: 'cb46b4f7310004503d5e93f1bb13139151d70a3aa6f6df247e8bfbe04ba819c2'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '518111'
+    dama-hear/serialised-bytes: '519558'
 data:
   hear__init__.py: |
     
@@ -2874,9 +2874,21 @@ data:
         return VERDICT_TERMINAL_STATE.get(verdict, STATE_PURGED)
     
     
+    #: `captured_utc_us` above this is not a time (and would overflow the float the receiver ages
+    #: from): 10**18 us is about the year 33658.
+    CAPTURED_UTC_US_MAX = 10 ** 18
+    #: How far a capture time may sit ahead of the receiver's clock: node and receiver clock skew.
+    #: A stamp further ahead is not a capture time; it is refused at init, not stored and clamped.
+    CAPTURED_FUTURE_SLACK_S = 300.0
+    
+    
     def validate_init(body: Mapping[str, object], *,
-                      credential_device_id: Optional[str]) -> Optional[str]:
+                      credential_device_id: Optional[str],
+                      now_utc_s: Optional[float] = None) -> Optional[str]:
         """Refusal reason for an init frame, or `None` when the frame is admissible.
+    
+        `now_utc_s` is the receiver's clock, used only to refuse a `captured_utc_us` further than
+        `CAPTURED_FUTURE_SLACK_S` ahead of it; None skips that one check.
     
         Field-shape only: it does not touch storage, does not decide whether the `clip_key` is
         already terminal (that needs the index), and never repairs a field.
@@ -2917,6 +2929,10 @@ data:
         if "captured_utc_us" in body:
             captured = body["captured_utc_us"]
             if not isinstance(captured, int) or isinstance(captured, bool) or captured <= 0:
+                return "captured_utc_invalid"
+            if captured > CAPTURED_UTC_US_MAX:
+                return "captured_utc_invalid"
+            if now_utc_s is not None and captured > (now_utc_s + CAPTURED_FUTURE_SLACK_S) * 1e6:
                 return "captured_utc_invalid"
         return None
     
@@ -8412,7 +8428,8 @@ data:
                                          detail="clip init body must be a JSON object")
             self._bind_shared(cred, body.get("device_id"))
             credential_device_id = str(body.get("device_id")) if cred.site_scoped else cred.device_id
-            reason = CU.validate_init(body, credential_device_id=credential_device_id)
+            reason = CU.validate_init(body, credential_device_id=credential_device_id,
+                                      now_utc_s=time.time())
             if reason is not None:
                 raise ProblemDetailError(status=422, code=reason, detail="clip init was refused")
             self._note_use(cred, body.get("device_id"))
@@ -8450,11 +8467,18 @@ data:
             if existing is not None:
                 same = all(existing.get(key) == body.get(key) for key in (
                     "device_id", "node", "boot", "sample", "clip_basename",
-                    "clip_bytes", "chunk_bytes", "upload_source", "upload_id", "captured_utc_us",
+                    "clip_bytes", "chunk_bytes", "upload_source", "upload_id",
                 ))
                 if not same:
                     raise ProblemDetailError(status=409, code="idempotency_conflict",
                                              detail="upload_id was reused with different metadata")
+                # The capture time is not identity: a card clip's stamp can be re-derived between
+                # attempts. The first one stored is kept; one arriving for an upload that had none is
+                # recorded, so the clip is still aged from capture.
+                if existing.get("captured_utc_us") is None and body.get("captured_utc_us") is not None:
+                    existing["captured_utc_us"] = body["captured_utc_us"]
+                    existing["updated_at"] = utc_now()
+                    self._write_clip_meta(root, existing)
                 return self._clip_response(existing, request_id=request_id)
             now = utc_now()
             meta: Dict[str, Any] = {
