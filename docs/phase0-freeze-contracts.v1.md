@@ -14,9 +14,9 @@ python3 tools/freeze_contracts.py --check
 
 | section | sha256 |
 | --- | --- |
-| baseline | d8e9e5222e0ffaf4578ca7fd2b260571636adc5b7761717637b2096946dfe9d0 |
+| baseline | 8f1ec8eb88b0c8eee2ebcbb9226fe26bf036d3a38518c44b83fc60f757f0ce1e |
 | wire_profiles | 4ea3d122ddf5d4f736624acd394fec2a82a8cec8550fc63c36f1af1e6502bbba |
-| firmware_build_metadata | 414508c177dbf9b6c530a165a133e6687926e3672ef2a4f617c6a51def044838 |
+| firmware_build_metadata | 03252374fef7a00fc6d9a102f7361e501b76b204096f05c2a02d65e8e21900ff |
 | schemas | 093cdafddb09365291f71e7fc02ca1a9018253a9e5e9a3af0a8781ff7ada3eb9 |
 | published_contracts | b5440e896cf8eeccea332da516713693cd3b4bfe097dbe005583175521816009 |
 | mqtt_topics | 800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8 |
