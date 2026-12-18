@@ -122,13 +122,20 @@ static inline int ce_judge(int time_ok, int64_t now_us, int this_boot, int64_t r
 // anchored, and it is under max_age_us old. The receiver ages a stored clip from when it arrived,
 // so a clip uploaded at age A lives A + the receiver's retention in all: uploads stop at a small
 // A, and an older clip stays on the card until the 24 h expiry deletes it.
+// The clip's capture time as ce_young judges it: its dets row stamp, else (running boot only) its
+// sample's UTC through the boot's anchors; 0 when neither is a time.
+static inline int64_t ce_capture_utc(int64_t now_us, int this_boot, int64_t row_utc,
+                                     int64_t sample_utc) {
+  if (row_utc >= CE_UTC_FLOOR_US && row_utc <= now_us + CE_FUTURE_SLACK_US) return row_utc;
+  if (this_boot && sample_utc >= CE_UTC_FLOOR_US && sample_utc <= now_us + CE_FUTURE_SLACK_US)
+    return sample_utc;
+  return 0;
+}
+
 static inline int ce_young(int time_ok, int64_t now_us, int this_boot, int64_t row_utc,
                            int64_t sample_utc, int64_t max_age_us) {
   if (!time_ok || now_us < CE_UTC_FLOOR_US) return 0;
-  int64_t t = 0;
-  if (row_utc >= CE_UTC_FLOOR_US && row_utc <= now_us + CE_FUTURE_SLACK_US) t = row_utc;
-  else if (this_boot && sample_utc >= CE_UTC_FLOOR_US && sample_utc <= now_us + CE_FUTURE_SLACK_US)
-    t = sample_utc;
+  int64_t t = ce_capture_utc(now_us, this_boot, row_utc, sample_utc);
   return t && now_us - t < max_age_us;
 }
 

@@ -1097,3 +1097,49 @@ class TestAClipNamedForAnotherNodeIsNotFiled:
         HD.drain_node(pl, "mach", "10.0.0.2")
         rows = list(CL.read_outcomes(pl.root).values())
         assert [r["outcome"] for r in rows] == ["refused_node"], rows
+
+
+# ---------------------------------------------------------------- 24 h from capture, not fetch
+
+def _stored_wavs(tmp_path):
+    return sorted((tmp_path / "pool" / "clips").rglob("*.wav"))
+
+
+def test_a_drained_clip_with_an_anchored_stamp_is_dated_from_its_capture(tmp_path, wired):
+    """The receiver's 24 h expiry ages a clip by mtime: a drained clip's mtime is its capture."""
+    wired(dets_rows=[_dets_row(_name(500), sample=500, utc_us=1757459321000000)],
+          clips={_name(500): _wav()})
+    r = HD.drain_node(_pool(tmp_path), "nyquist", "10.0.0.1")
+    assert r["clips_fetched"] == 1
+    got = _stored_wavs(tmp_path)
+    assert [p.parent.parent.name for p in got] == ["2025-09-09"]
+    assert got[0].stat().st_mtime == 1757459321.0
+
+
+def test_twin_a_drained_clip_without_a_stamp_keeps_its_arrival_time(tmp_path, wired):
+    import time
+    before = time.time()
+    wired(dets_rows=[_dets_row(_name(501), sample=501, utc_us=0)], clips={_name(501): _wav()})
+    r = HD.drain_node(_pool(tmp_path), "nyquist", "10.0.0.1")
+    assert r["clips_fetched"] == 1
+    got = _stored_wavs(tmp_path)
+    assert [p.parent.parent.name for p in got] == ["unanchored"]
+    assert before - 1 <= got[0].stat().st_mtime <= time.time() + 1
+
+
+@pytest.mark.parametrize("captured", [None, 0, -1.0, float("nan"), float("inf"), True, "1"])
+def test_date_from_capture_leaves_a_file_without_a_usable_time_alone(tmp_path, captured):
+    p = tmp_path / "c.wav"
+    p.write_bytes(b"RIFF")
+    os.utime(p, (1800000000.0, 1800000000.0))
+    assert CL.date_from_capture(str(p), captured, 1800000500.0) is None
+    assert p.stat().st_mtime == 1800000000.0
+
+
+def test_date_from_capture_back_dates_and_never_forward_dates(tmp_path):
+    p = tmp_path / "c.wav"
+    p.write_bytes(b"RIFF")
+    assert CL.date_from_capture(str(p), 1799990000, 1800000000.0) == 1799990000.0
+    assert p.stat().st_mtime == 1799990000.0
+    assert CL.date_from_capture(str(p), 1800009999.0, 1800000000.0) == 1800000000.0
+    assert p.stat().st_mtime == 1800000000.0

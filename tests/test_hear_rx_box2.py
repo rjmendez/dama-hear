@@ -24,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
@@ -91,8 +92,8 @@ def clipfw():
         " return hear_clip_complete_idempotency_key(d, u, s, o, c);}\n"
         "int w_init_body(const char *d, const char *n, const char *b, uint32_t s,"
         " const char *bn, uint32_t cb, uint32_t ch, const char *src, const char *u,"
-        " char *o, size_t c){"
-        " return hear_clip_init_body(d, n, b, s, bn, cb, ch, src, u, o, c);}\n"
+        " int64_t cap_us, char *o, size_t c){"
+        " return hear_clip_init_body(d, n, b, s, bn, cb, ch, src, u, cap_us, o, c);}\n"
         "int w_complete_body(uint32_t cb, const char *s, char *o, size_t c){"
         " return hear_clip_complete_body(cb, s, o, c);}\n"
         "int w_chunk_path(const char *u, uint32_t i, char *o, size_t c){"
@@ -213,7 +214,7 @@ def _clip_request(addr, method, path, content_type, body: bytes, *, idem=None, d
 class FwClip:
     """One clip pushed the way clip_push_step() pushes it: init, PUT per chunk, complete."""
 
-    def __init__(self, fw, sample: int, wav: bytes):
+    def __init__(self, fw, sample: int, wav: bytes, captured_utc_us: int = 0):
         self.fw, self.wav = fw, wav
         self.basename = "%s-%s-%010d.wav" % (NODE, BOOT, sample)
         out = ctypes.create_string_buffer(64)
@@ -221,7 +222,8 @@ class FwClip:
         self.upload_id = out.value.decode()
         self.init_body = _s(fw.w_init_body, NODE.encode(), NODE.encode(), BOOT.encode(), sample,
                             self.basename.encode(), len(wav), fw.w_chunk_bytes(),
-                            fw.w_str(5), self.upload_id.encode()).encode()
+                            fw.w_str(5), self.upload_id.encode(),
+                            ctypes.c_int64(captured_utc_us)).encode()
         self.init_idem = _s(fw.w_init_idem, NODE.encode(), self.upload_id.encode(), cap=160)
         sha = ctypes.create_string_buffer(65)
         fw.w_sha((ctypes.c_uint8 * len(wav)).from_buffer_copy(wav), len(wav), sha)
@@ -429,6 +431,96 @@ def test_same_clip_with_a_working_check_is_promoted(tmp_path):
 
 
 # --------------------------------------------------------------- the 24 h expiry
+
+def _upload(tmp_path, clipfw, sample, captured_utc_us=0):
+    """One firmware-framed upload into a real receiver; (pool file, complete body)."""
+    clip = FwClip(clipfw, sample, _noise_clip(), captured_utc_us=captured_utc_us)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        assert clip.init(addr)[0] == 201
+        status, body = clip.chunks_and_complete(addr)
+    assert (status, body["state"]) == (200, "promoted")
+    return tmp_path / "pool" / body["pool_path"], body
+
+
+def _sweep(tmp_path):
+    return AG.AudioRetention(pool_root=str(tmp_path / "pool"), raw_trees=[]).sweep_now()
+
+
+def test_a_clip_uploaded_with_its_capture_time_is_aged_from_capture(tmp_path, clipfw):
+    """Owner rule: 24 h from capture. A card clip captured 25 h ago is past it on arrival."""
+    captured_s = int(time.time()) - 25 * 3600
+    path, _ = _upload(tmp_path, clipfw, 240479170, captured_utc_us=captured_s * 1_000_000)
+    assert path.stat().st_mtime == captured_s
+    got = _sweep(tmp_path)
+    assert (got["files_deleted"], got["failed"], path.exists()) == (1, 0, False)
+
+
+def test_twin_a_clip_uploaded_without_a_capture_time_is_aged_from_arrival(tmp_path, clipfw):
+    before = time.time()
+    path, _ = _upload(tmp_path, clipfw, 240479171)
+    assert before - 1 <= path.stat().st_mtime <= time.time() + 1
+    got = _sweep(tmp_path)
+    assert (got["files_deleted"], got["failed"], path.exists()) == (0, 0, True)
+
+
+def test_a_capture_time_ahead_of_arrival_cannot_make_a_clip_younger(tmp_path, clipfw):
+    before = time.time()
+    path, _ = _upload(tmp_path, clipfw, 240479172,
+                      captured_utc_us=int((before + 7 * 86400) * 1_000_000))
+    assert before <= path.stat().st_mtime <= time.time()
+
+
+def test_a_reinit_with_a_different_capture_time_is_an_idempotency_conflict(tmp_path, clipfw):
+    first = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000000000000)
+    same = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000000000000)
+    other = FwClip(clipfw, 240479173, _noise_clip(), captured_utc_us=1797000001000000)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        assert first.init(addr)[0] == 201
+        assert same.init(addr)[0] == 200
+        status, body = other.init(addr)
+    assert (status, body["code"]) == (409, "idempotency_conflict")
+
+
+def test_an_init_with_a_malformed_capture_time_is_refused(tmp_path, clipfw):
+    clip = FwClip(clipfw, 240479174, _noise_clip())
+    init = json.loads(clip.init_body)
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        bad = _clip_request(addr, "POST", clipfw.w_str(0).decode(), clipfw.w_str(1).decode(),
+                            json.dumps(dict(init, captured_utc_us=-5)).encode(),
+                            idem=clip.init_idem)
+        good = _clip_request(addr, "POST", clipfw.w_str(0).decode(), clipfw.w_str(1).decode(),
+                             json.dumps(dict(init, captured_utc_us=5)).encode(),
+                             idem=clip.init_idem)
+    assert (bad[0], bad[1]["code"]) == (422, "captured_utc_invalid")
+    assert good[0] == 201
+
+
+def test_a_batch_clip_with_an_anchored_observed_at_is_aged_from_it(tmp_path):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    envelope = {"kind": "clip", "device_id": NODE, "observed_at": "2026-12-10T00:00:00Z",
+                "clock": {"valid": True},
+                "payload": {"clip": "/clips/%s-%s-%010d.wav" % (NODE, BOOT, 8),
+                            "wav_b64": base64.b64encode(_noise_clip()).decode("ascii")}}
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, envelope), envelope)
+    assert (got.state, got.pool_path) == ("promoted", "clips/2026-12-10/nyquist/"
+                                          "nyquist-00002a9f13c0-0000000008.wav")
+    assert (tmp_path / "pool" / got.pool_path).stat().st_mtime == 1796860800.0
+
+
+def test_twin_a_batch_clip_without_a_valid_clock_is_aged_from_arrival(tmp_path):
+    before = time.time()
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    envelope = {"kind": "clip", "device_id": NODE, "observed_at": "2026-12-10T00:00:00Z",
+                "clock": {"valid": False},
+                "payload": {"clip": "/clips/%s-%s-%010d.wav" % (NODE, BOOT, 9),
+                            "wav_b64": base64.b64encode(_noise_clip()).decode("ascii")}}
+    got = adapter.promoter.ensure(adapter.durable_store, _persisted(adapter, envelope), envelope)
+    assert got.pool_path == "clips/unanchored/nyquist/nyquist-00002a9f13c0-0000000009.wav"
+    assert before - 1 <= (tmp_path / "pool" / got.pool_path).stat().st_mtime <= time.time() + 1
+
 
 def test_expiry_deletes_audio_older_than_24h_and_keeps_younger(tmp_path):
     now = 1_800_000_000.0

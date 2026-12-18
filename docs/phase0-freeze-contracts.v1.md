@@ -14,14 +14,14 @@ python3 tools/freeze_contracts.py --check
 
 | section | sha256 |
 | --- | --- |
-| baseline | b1792bd51b51bec3706be1713b353ff08a4a7b74aa121bc2501fa2b89262a8e6 |
+| baseline | 33e783faeacc39b0cac260b01951cf7899695653a24b006694d2a6cdc3959758 |
 | wire_profiles | 4ea3d122ddf5d4f736624acd394fec2a82a8cec8550fc63c36f1af1e6502bbba |
-| firmware_build_metadata | d6951ae1f123240f8ce1d31934af32e0bd3dc3746dde7eb97efed65f787a7c19 |
+| firmware_build_metadata | 65bb13ac4d487d948ca1c0aa2b2624ccd41decb469ba672c438b2833075b24ba |
 | schemas | 093cdafddb09365291f71e7fc02ca1a9018253a9e5e9a3af0a8781ff7ada3eb9 |
 | published_contracts | b5440e896cf8eeccea332da516713693cd3b4bfe097dbe005583175521816009 |
 | mqtt_topics | 800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8 |
 | redis_keys | d7ca4d6fb110a1d3587adf6357413412444957728ae13cefe047279c85729a03 |
-| kubernetes_and_pvc_layout | 2ad06ce5327e36aeaf9b622117931316f2e1bf644ab9a78c81865cea0e2f56d4 |
+| kubernetes_and_pvc_layout | f3c71821409f04dc6ed6ffe64c1fb71348e10dd363755deefd4abd1d39219cd7 |
 | corpus_fixture_metadata | 52ddc9da76e76e5b920512c82bb9529b9075fea44faa6ce526d9347b35550af0 |
 
 ## Compatibility
@@ -229,8 +229,8 @@ Manifest hashes:
 | deploy/k8s/hear-birdnet.yaml | 7474 | 9a4265e78c5c03e10a563b1a178582492e3f0aeef0c47f630f56fe23c06c6aa5 |
 | deploy/k8s/hear-drain.yaml | 20033 | b941205b8efd6a62f6d1efd9d626bb86cc441ef4e445c9ba6882f22f8eb67bd4 |
 | deploy/k8s/hear-embed.yaml | 9190 | 1f3e86e8d5d1f57f4bc5d8d4ca6adb958671f5a65c7db7b21e47225916d465ad |
-| deploy/k8s/hear-heartbeat.yaml | 7399 | 53127e2de00d0ceaaf95833dbc7e2bf812ae321fee8456557ddb03a62076615e |
-| deploy/k8s/hear-mqtt-bridge.yaml | 6546 | 59349f6b161b45d021f326c4c7a0f3a1466439d0d6602a83d0e7f7d3b21996cf |
+| deploy/k8s/hear-heartbeat.yaml | 7399 | 4d07f4f087cb1a33e13f35699ddd9a655980f6eb8161fad7a36531f4825e95b7 |
+| deploy/k8s/hear-mqtt-bridge.yaml | 6546 | cc553d19984e938dc4f47b27e839b7d216d674b73b8f21252156c50c08a8e593 |
 | deploy/k8s/hear-pool-backup.yaml | 15918 | 269a57100ca6078c5b5321cf2d13780fb70d46b440c2b2ecd3db940cb45efb26 |
 | deploy/k8s/hear-score.yaml | 11126 | 03c0713d22b23d3f06177c79ca6d612925768c98d566f012fc01d209de5dcf0d |
 | deploy/k8s/hear-tag.yaml | 15625 | 367ed67528bb15a5dd652bf924db0af409a8f65c1b00128c0a3b14e990be1890 |

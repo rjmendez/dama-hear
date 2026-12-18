@@ -1482,6 +1482,8 @@ def _store_clip(root: str, node: str, cand: Dict[str, Any], body: bytes) -> str:
     tmp = "%s.%d.tmp" % (p, os.getpid())
     with open(tmp, "wb") as fh:
         fh.write(body)
+    # Aged from its capture (the detection's anchored stamp), not from when the drain fetched it.
+    CL.date_from_capture(tmp, cand["ts_utc_s"] if cand.get("anchored") else None, time.time())
     os.replace(tmp, p)
     return os.path.relpath(p, root)
 
