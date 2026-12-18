@@ -211,3 +211,82 @@ static inline int hear_clip_status_path(const char *upload_id, char *out, size_t
   int n = snprintf(out, cap, HEAR_CLIP_STATUS_PATH_FMT, upload_id);
   return (n > 0 && (size_t)n < cap) ? n : -1;
 }
+
+// ---------------------------------------------------------------- SD-backed clips (source "sd")
+// A clip on the card is named <node>-<boot>-<sample>.wav (clip_order.h). Its upload identity is
+// the same (node, boot, sample) a ring upload of that window would have used, so a card clip and
+// a ring push of the same detection converge on one upload_id. Returns 1 and fills boot (13 B:
+// CLIP_BOOT_HEX + NUL) and *sample only for a basename of this node in that shape; a legacy name,
+// another node's clip, or anything else returns 0 and is never uploaded.
+#include "clip_order.h"
+static inline int hear_clip_sd_name(const char *basename, const char *node, char boot[CLIP_BOOT_HEX + 1],
+                                    uint32_t *sample) {
+  clip_key_t k;
+  size_t nn = strlen(node);
+  const size_t tail = 1 + CLIP_BOOT_HEX + 1 + CLIP_SAMPLE_DIGITS + 4;
+  if (!nn || strlen(basename) != nn + tail || strncmp(basename, node, nn) != 0) return 0;
+  if (!clip_parse(basename, &k)) return 0;
+  memcpy(boot, basename + nn + 1, CLIP_BOOT_HEX);
+  boot[CLIP_BOOT_HEX] = 0;
+  *sample = k.sample;
+  return 1;
+}
+
+// The string value of "key" in a small flat JSON body (a clip status or a problem document):
+// 1 and out filled when found and it fits, else 0. Not a JSON parser: no escapes are decoded (the
+// values read here are fixed tokens), and the first occurrence of the key wins.
+static inline int hear_clip_json_str(const char *body, size_t len, const char *key, char *out,
+                                     size_t cap) {
+  char pat[40];
+  int pn = snprintf(pat, sizeof pat, "\"%s\"", key);
+  if (pn <= 0 || (size_t)pn >= sizeof pat || !body || !cap) return 0;
+  for (size_t i = 0; i + (size_t)pn <= len; i++) {
+    if (memcmp(body + i, pat, (size_t)pn) != 0) continue;
+    size_t j = i + (size_t)pn;
+    while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+    if (j >= len || body[j] != ':') return 0;
+    j++;
+    while (j < len && (body[j] == ' ' || body[j] == '\t')) j++;
+    if (j >= len || body[j] != '"') return 0;
+    j++;
+    size_t k = 0;
+    while (j < len && body[j] != '"' && body[j] != '\\') {
+      if (k + 1 >= cap) return 0;
+      out[k++] = body[j++];
+    }
+    if (j >= len || body[j] != '"') return 0;
+    out[k] = 0;
+    return 1;
+  }
+  return 0;
+}
+
+// Whether the receiver's answer settles a card clip for good, so the node may delete its copy.
+// phase: 0 init, 1 chunk, 2 complete (hear_node.ino's CLIP_PUSH_* order); body: the response.
+//   - complete, 2xx, "state":"promoted": the receiver keeps it.
+//   - complete, 2xx, "state":"purged" with "reason":"SPEECH_DETECTED": it held speech and was
+//     destroyed there with a receipt, so the card copy must go too.
+//   - init, 409 with "code" clip_key_already_stored: the receiver already keeps this clip_key.
+//   - init, 409 with "code" clip_key_purged and "purge_reason":"SPEECH_DETECTED": it was purged
+//     there for speech. Purged for any other (fail-closed) reason, or no reason given: kept.
+//   Any other 409 (idempotency_conflict stores nothing) is not proof.
+// Everything else keeps the clip on the card, under the 24 h expiry: a purge for a fail-closed
+// reason (vad_inference_error, clip_not_canonical_wav, ...), refused or skipped, a 503 because the
+// speech check is unavailable, a refused chunk, a connect failure.
+static inline int hear_clip_sd_settled(int phase, int code, const char *body, size_t len) {
+  char v[40];
+  if (phase == 2 && code >= 200 && code < 300) {
+    if (!hear_clip_json_str(body, len, "state", v, sizeof v)) return 0;
+    if (strcmp(v, "promoted") == 0) return 1;
+    if (strcmp(v, "purged") != 0) return 0;
+    return hear_clip_json_str(body, len, "reason", v, sizeof v) &&
+           strcmp(v, "SPEECH_DETECTED") == 0;
+  }
+  if (phase == 0 && code == 409 && hear_clip_json_str(body, len, "code", v, sizeof v)) {
+    if (strcmp(v, "clip_key_already_stored") == 0) return 1;
+    if (strcmp(v, "clip_key_purged") != 0) return 0;
+    return hear_clip_json_str(body, len, "purge_reason", v, sizeof v) &&
+           strcmp(v, "SPEECH_DETECTED") == 0;
+  }
+  return 0;
+}

@@ -2391,6 +2391,40 @@ def test_the_shared_writer_query_is_served_from_an_index(tmp_path):
 
 
 
+# --------------------------------------------------------------- a purged clip_key says why
+
+def test_reinit_of_a_clip_purged_for_speech_says_speech(tmp_path, clipfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        clip = FwClip(clipfw, 240479190, _speech_clip())
+        assert clip.init(addr)[0] == 201
+        assert clip.chunks_and_complete(addr)[1]["reason"] == "SPEECH_DETECTED"
+        status, body = FwClip(clipfw, 240479190, _speech_clip()).init(addr)
+    assert (status, body["code"], body["purge_reason"]) == (409, "clip_key_purged",
+                                                            "SPEECH_DETECTED")
+
+
+def test_twin_reinit_of_a_clip_purged_fail_closed_says_the_fail_closed_reason(tmp_path, clipfw):
+    adapter = _adapter(tmp_path, vad=HR._UnavailableVad("test", "detector fault"))
+    with box2_server(adapter) as addr:
+        clip = FwClip(clipfw, 240479191, _noise_clip())
+        assert clip.init(addr)[0] == 201
+        assert clip.chunks_and_complete(addr)[1]["reason"] == "vad_inference_error"
+        status, body = FwClip(clipfw, 240479191, _noise_clip()).init(addr)
+    assert (status, body["code"], body["purge_reason"]) == (409, "clip_key_purged",
+                                                            "vad_inference_error")
+
+
+def test_twin_a_clip_never_purged_has_no_purge_reason_anywhere(tmp_path, clipfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        clip = FwClip(clipfw, 240479192, _noise_clip())
+        assert clip.init(addr)[0] == 201
+        assert clip.chunks_and_complete(addr)[1]["state"] == "promoted"
+        status, body = FwClip(clipfw, 240479192, _noise_clip()).init(addr)
+    assert (status, body["code"], "purge_reason" in body) == (409, "clip_key_already_stored", False)
+
+
 # --------------------------------------------------------------- the periodic health record (#316)
 
 def _fw_health(spoolfw, *, with_health=1, sd=0, seq=5, up=740):

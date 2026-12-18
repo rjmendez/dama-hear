@@ -162,9 +162,12 @@ class ProblemDetailError(RequestError):
     def __init__(self, *, status: int, code: str, detail: str,
                  retryable: bool = False,
                  field_errors: Optional[Sequence[Mapping[str, Any]]] = None,
-                 headers: Optional[Mapping[str, str]] = None):
+                 headers: Optional[Mapping[str, str]] = None,
+                 extensions: Optional[Mapping[str, Any]] = None):
         super().__init__(detail, status=status)
         self.code = code
+        #: Extra members of the problem document (RFC 9457 extension members).
+        self.extensions = dict(extensions or {})
         self.detail = detail
         self.retryable = bool(retryable)
         self.field_errors = [dict(row) for row in (field_errors or ())]
@@ -1983,8 +1986,12 @@ class BatchClipPromoter:
         }
 
     def _receipt_exists(self, clip_key: str) -> bool:
+        return self._receipt_for(clip_key) is not None
+
+    def _receipt_for(self, clip_key: str) -> Optional[Dict[str, Any]]:
+        """The first purge receipt for clip_key -- the one that made it terminal -- or None."""
         if not os.path.exists(self.audit_log):
-            return False
+            return None
         with open(self.audit_log, "r", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
@@ -1994,9 +2001,9 @@ class BatchClipPromoter:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("clip_key") == clip_key:
-                    return True
-        return False
+                if isinstance(record, dict) and record.get("clip_key") == clip_key:
+                    return record
+        return None
 
     def _store_clean_clip(self, clip: Dict[str, Any]) -> str:
         clip_store, _node_identity, _privacy_purge = self._modules()
@@ -2615,9 +2622,16 @@ class BatchIngestAdapter:
                    else "clip_refused_audio_retention")
             self.promoter.counters[key] += 1
             raise gate
-        if self.promoter._receipt_exists(upload_id):
+        receipt = self.promoter._receipt_for(upload_id)
+        if receipt is not None:
+            # Why it was purged, as the promotion recorded it: SPEECH_DETECTED, or the fail-closed
+            # reason. A card node deletes its copy only for speech (hear_clip_sd_settled); a clip
+            # purged because it could not be scored stays on its card under the 24 h expiry.
+            reason = receipt.get("fail_closed_reason") or receipt.get("verdict")
             raise ProblemDetailError(status=409, code="clip_key_purged",
-                                     detail="clip key was already purged")
+                                     detail="clip key was already purged",
+                                     extensions={"purge_reason": reason
+                                                 if isinstance(reason, str) else None})
         from hear import clips as clip_store
         current = clip_store.read_index(self.promoter.pool_root).get(upload_id)
         if current is not None and current.get("outcome") == "stored":
@@ -4108,6 +4122,8 @@ def make_handler(store: HeartbeatReceiverStore,
             }
             if exc.field_errors:
                 detail["field_errors"] = exc.field_errors
+            for key, value in exc.extensions.items():
+                detail.setdefault(key, value)
             body = encode_json(detail).encode("utf-8")
             self.send_response(exc.status)
             self.send_header("Content-Type", "application/problem+json")
