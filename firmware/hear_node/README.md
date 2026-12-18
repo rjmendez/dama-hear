@@ -546,6 +546,14 @@ deletions; one sweep every 10 min. Nothing outside `/clips`, and nothing there t
 touched. `/status` `clips.expired`, `clips.expired_unknown` (deleted with no known time) and
 `clips.expiry` (`wait_time`, `reading`, `deciding`, `idle`).
 
+**Card clips go to the receiver's speech check.** A card node uploads each clip on its card to the push clip routes, the same ones a cardless node uses, with `upload_source` `sd`. Its identity is the same `(node, boot, sample)` a ring push of that window would have had.
+- The receiver scores each clip for speech before keeping anything. A clip with speech is purged there, with a receipt.
+- The card copy is deleted only when the answer settles the clip: a 2xx to `complete` (promoted or purged), or a 409 to `init` or `complete` (the receiver already holds that key).
+- Any other answer keeps the clip on the card: a 503 because the speech check is unavailable, a refused chunk, a refused `complete`, or a transport failure. The next try waits 60 s, and the 24 h expiry above still applies to a kept clip.
+- Uploads run only when no detection is waiting to be cut, one request per `loop()` pass. Each 32 KiB chunk is read on the transport task.
+- Other nodes' clips and legacy names are never sent.
+- `/status` `clip_push.sd` reports `ok`, `gone` (409), `kept`, `deleted`, `delete_fail`, `read_fail` and `next`.
+
 ### Exhaustion is visible, and a full card does not read as a quiet period
 
 `clip_written` advances **only** after the full 480 044 B has landed. Every refusal has its own

@@ -211,3 +211,34 @@ static inline int hear_clip_status_path(const char *upload_id, char *out, size_t
   int n = snprintf(out, cap, HEAR_CLIP_STATUS_PATH_FMT, upload_id);
   return (n > 0 && (size_t)n < cap) ? n : -1;
 }
+
+// ---------------------------------------------------------------- SD-backed clips (source "sd")
+// A clip on the card is named <node>-<boot>-<sample>.wav (clip_order.h). Its upload identity is
+// the same (node, boot, sample) a ring upload of that window would have used, so a card clip and
+// a ring push of the same detection converge on one upload_id. Returns 1 and fills boot (13 B:
+// CLIP_BOOT_HEX + NUL) and *sample only for a basename of this node in that shape; a legacy name,
+// another node's clip, or anything else returns 0 and is never uploaded.
+#include "clip_order.h"
+static inline int hear_clip_sd_name(const char *basename, const char *node, char boot[CLIP_BOOT_HEX + 1],
+                                    uint32_t *sample) {
+  clip_key_t k;
+  size_t nn = strlen(node);
+  const size_t tail = 1 + CLIP_BOOT_HEX + 1 + CLIP_SAMPLE_DIGITS + 4;
+  if (!nn || strlen(basename) != nn + tail || strncmp(basename, node, nn) != 0) return 0;
+  if (!clip_parse(basename, &k)) return 0;
+  memcpy(boot, basename + nn + 1, CLIP_BOOT_HEX);
+  boot[CLIP_BOOT_HEX] = 0;
+  *sample = k.sample;
+  return 1;
+}
+
+// Whether the receiver's answer settles a card clip for good, so the node may delete its copy:
+// a 2xx to complete (the clip was scored -- promoted, or purged with a receipt if it held speech),
+// or a 409 to init or complete (the receiver already holds that clip_key: stored, or purged and
+// terminal). Anything else -- a refused chunk, a 503 because the speech check is unavailable, a
+// connect failure -- leaves the clip on the card for a later try, and the 24 h expiry still
+// applies to it. phase: 0 init, 1 chunk, 2 complete (hear_node.ino's CLIP_PUSH_* order).
+static inline int hear_clip_sd_settled(int phase, int code) {
+  if (phase == 2 && code >= 200 && code < 300) return 1;
+  return (phase == 0 || phase == 2) && code == 409;
+}
