@@ -415,6 +415,7 @@ def test_a_stream_can_be_decided_before_anything_reaches_the_disk(tmp_path):
 
 
 def test_a_clean_stream_yields_no_receipt():
+    """On the named band_energy engine: `auto` has no model in this environment and refuses."""
     import io
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
@@ -422,7 +423,22 @@ def test_a_clean_stream_yields_no_receipt():
         wav.setsampwidth(2)
         wav.setframerate(RATE)
         wav.writeframes((gunshot() * 32767).astype("<i2").tobytes())
-    assert P.purge_wav_bytes(buf.getvalue(), node="n") is None
+    assert P.purge_wav_bytes(buf.getvalue(), node="n", vad=P.BandEnergyVAD()) is None
+
+
+def test_a_stream_judged_by_auto_without_silero_is_purged_not_kept(tmp_path, monkeypatch):
+    """The twin above, on `auto` with no model: the clip is refused (fail-closed receipt)."""
+    import io
+    monkeypatch.setenv("HEAR_SILERO_VAD_MODEL", str(tmp_path / "absent.onnx"))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes((gunshot() * 32767).astype("<i2").tobytes())
+    rec = P.purge_wav_bytes(buf.getvalue(), node="n")
+    assert rec is not None
+    assert (rec.verdict, rec.fail_closed_reason) == (P.VERDICT_SPEECH, P.REASON_INFERENCE)
 
 
 def test_a_malformed_stream_is_refused_rather_than_raising(tmp_path):
@@ -633,12 +649,65 @@ def test_the_engine_name_is_on_every_receipt(tmp_path):
     assert rec["vad_engine"] == P.BandEnergyVAD.name
 
 
-def test_load_vad_falls_back_but_never_silently(tmp_path):
-    vad = P.load_vad("auto")
-    assert hasattr(vad, "detect") and getattr(vad, "name", "")
+def test_load_vad_auto_refuses_without_silero_instead_of_falling_back(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEAR_SILERO_VAD_MODEL", str(tmp_path / "absent.onnx"))
+    for engine in ("auto", "silero", None, " AUTO "):
+        with pytest.raises(P.PurgeError, match=r"needs Silero and it is not installed here"):
+            P.load_vad(engine)
+
+
+def test_twin_load_vad_auto_returns_silero_when_it_loads(monkeypatch):
+    from hear.privacy import silero_vad
+
+    calls = []
+    sentinel = object()
+
+    def recording_load_vad(**kwargs):
+        calls.append(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(silero_vad, "load_vad", recording_load_vad)
+    assert P.load_vad("auto") is sentinel
+    assert calls == [{"threshold": 0.10, "min_speech_ms": 0.0}]
+
+
+def test_band_energy_is_only_ever_had_by_naming_it():
     assert isinstance(P.load_vad("band_energy"), P.BandEnergyVAD)
-    with pytest.raises(P.PurgeError):
+    with pytest.raises(P.PurgeError, match=r"unknown vad engine 'whatever-is-installed'"):
         P.load_vad("whatever-is-installed")
+
+
+# ---------------------------------------------------------------- the 0.10 boundary
+# BMA360: speech_p >= 0.10 is a voice. Held for 2 s so length plays no part; and with
+# DEFAULT_MIN_SPEECH_MS = 0 one frame at 0.10 is a voice too.
+
+def _defaults(probs):
+    return P.decision_from_probs(probs, hop_s=0.01, frame_s=0.032,
+                                 threshold=P.DEFAULT_THRESHOLD,
+                                 min_speech_ms=P.DEFAULT_MIN_SPEECH_MS, engine="t",
+                                 neg_threshold=P.DEFAULT_NEG_THRESHOLD)
+
+
+def test_a_clip_held_at_0_0999_is_not_speech():
+    d = _defaults([0.0999] * 200)
+    assert (d.speech, d.spans) == (False, ())
+
+
+def test_a_clip_held_at_exactly_0_10_is_speech():
+    d = _defaults([0.10] * 200)
+    assert d.speech is True
+    assert len(d.spans) == 1 and d.spans[0].start_s == 0.0
+    assert d.spans[0].end_s == pytest.approx(199 * 0.01 + 0.032)
+
+
+def test_one_frame_at_0_10_in_silence_is_speech():
+    d = _defaults([0.0] * 100 + [0.10] + [0.0] * 100)
+    assert d.speech is True and len(d.spans) == 1
+
+
+def test_twin_one_frame_at_0_0999_in_silence_is_not():
+    d = _defaults([0.0] * 100 + [0.0999] + [0.0] * 100)
+    assert d.speech is False
 
 
 # ---------------------------------------------------------------- the CLI
@@ -742,14 +811,19 @@ from tests import privacy_signals as SIG  # noqa: E402
 #: frequency but no pitch that survives from one frame to the next -- and the two columns agree.
 #: The rows are asserted rather than described so that tuning the fallback shows up here as a
 #: decision instead of as a silent change in what a rainy night deletes.
+#:
+#: ⚠️AT THE 0.10 POLICY THRESHOLD (policy v2) THE FALLBACK DESTROYS PINK NOISE AGAIN; Silero, at
+#: 0.028 and 0.021, still does not. That is the band_energy engine erring toward destruction, and
+#: it is one reason `auto` no longer falls back to it: only a deployment that names band_energy
+#: gets these verdicts.
 SHARED_FIXTURES = (
     # name,                 holds speech, band_energy purges, silero peak (golden)
     ("speech_like",         True,         True,               0.999),
     ("silence",             False,        False,              0.009),
     ("gaussian_noise",      False,        False,              0.030),
     ("gaussian_noise_loud", False,        False,              0.041),
-    ("pink_noise",          False,        False,              0.028),
-    ("pink_noise_loud",     False,        False,              0.021),
+    ("pink_noise",          False,        True,               0.028),
+    ("pink_noise_loud",     False,        True,               0.021),
     ("bird_chirps",         False,        False,              0.018),
     ("tone_1k",             False,        False,              0.006),
 )

@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "2eefee72c7625e0c23c396ce985bd5a7d01b9c1280ab74e1f4bf1b8e279e57e0",
+  "baseline_hash": "d8e9e5222e0ffaf4578ca7fd2b260571636adc5b7761717637b2096946dfe9d0",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "ec5d01014ddadf723f5ae65385dc386121224acde82e785b81ac29aaf7229675",
+    "section_hash": "414508c177dbf9b6c530a165a133e6687926e3672ef2a4f617c6a51def044838",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "4fb99bfe73dc58e9aae0d87ff3630bb194fb88c8e897f8e01c01d46894e7d657",
-        "size_bytes": 64003
+        "sha256": "d1f1ef61b59afa66d26573d3a6f9f211064ee332ae6ec164a4594c3959872bea",
+        "size_bytes": 62887
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,8 +323,8 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "28d01a4ec0ff74507e162d644a41f2a83a625ddc851c371ceac92585d7d54536",
-        "size_bytes": 432799
+        "sha256": "4c21cec56f6b1738ecc7342bb415bb9a8ad4907a7ebfba8f6c666b115fff94af",
+        "size_bytes": 425524
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
@@ -490,7 +490,7 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "9b139f4db7b644ce05f5a4a0477e1d300946342f1859cb2a59b13c429e64c48b",
+        "sha256": "976ada891cf27dfe66224c3be95e62d67e8f4dc6cd8bb5f4c158441ff6ebfe90",
         "size_bytes": 7399
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "1064182fcaa3fd1b7efa7bac979b8574640e2b3a711673b9e7b5265be6ac18d8"
+    "section_hash": "a633940aef19a735941b2bbfb497ede7b2108ca675974d34a183246f76902ef7"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",

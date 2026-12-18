@@ -296,15 +296,18 @@ that runs on every clip is cheaper than a distribution shift nobody can date.
 
 | Parameter | **PROPOSED DEFAULT** | Meaning |
 |---|---|---|
-| `speech_threshold` | **0.50** | probability at or above which a frame opens a speech segment |
-| `neg_threshold` | **0.35** | probability strictly below which a frame may close one |
-| `min_speech_duration_ms` | **250** | a segment shorter than this is discarded as a blip |
+| `speech_threshold` | **0.10** (policy v2; was 0.50) | probability at or above which a frame opens a speech segment |
+| `neg_threshold` | **0.05** (was 0.35) | probability strictly below which a frame may close one |
+| `min_speech_duration_ms` | **0** (was 250) | a segment shorter than this is discarded as a blip |
 | `min_silence_duration_ms` | **300** | silence shorter than this does **not** close a segment; it is bridged |
 | `speech_pad_ms` | **30** | margin added to each end of an accepted segment |
 | `purge_threshold` | **= `speech_threshold`** | see §4.4 — deliberately not a separate, looser knob |
 
-These are the upstream reference values. They are **PROPOSED**, not measured on this fleet (§10
-gate 3). Every one of them is recorded on the receipt of every clip it judged, so a later change
+**Policy v2 (2026-12-16):** `speech_threshold` is the BMA360 rule, `speech_p >= 0.10` is a voice,
+and nothing opened is discarded as a blip, so with the defaults a clip is `SPEECH_DETECTED` exactly
+when one frame reaches 0.10. The real v5 graph's loudest recorded ambient fixture peaks at 0.041
+(`testdata/silero_vad_golden.json`), so the voice fixture still separates. The other values are the
+upstream reference values, **PROPOSED**, not measured on this fleet (§10 gate 3). Every one of them is recorded on the receipt of every clip it judged, so a later change
 is dateable and a past verdict is reproducible.
 
 ### 4.2 Hysteresis, and why two thresholds
@@ -733,6 +736,10 @@ gap between a working purge and an auditable one, and it is recorded so the next
 list rather than a feeling.
 
 ### 12.3 The disagreement that is not cosmetic: `load_vad("auto")` falls back
+
+**Resolved 2026-12-16 by option 2:** `load_vad("auto")` raises `PurgeError` when Silero is not
+loadable, and every caller refuses (purges) the clip. `band_energy` runs only where a deployment
+names it. The text below is the record of why.
 
 §9 says a missing model is `vad_unavailable` and **purges**, loudly. The shipped `load_vad("auto")`
 instead falls back to `BandEnergyVAD` — a stdlib+numpy voiced-band/harmonicity detector with no
