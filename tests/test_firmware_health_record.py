@@ -103,8 +103,9 @@ class TestTheHealthBatch:
         assert {k: frame[k] for k in ("batch_schema_version", "batch_id", "device_id", "sent_at")} == {
             "batch_schema_version": 1, "batch_id": "kasami-0011223344556677-h5",
             "device_id": "kasami", "sent_at": "2026-12-17T12:00:00Z"}
+        # no batch_sequence: that counter is the spool's (hear_rx gap tracking)
         assert frame["producer"] == {"boot_id": "0011223344556677", "boot_epoch_us": 1789244239000000,
-                                     "batch_sequence": 5, "spool_backlog": 3}
+                                     "spool_backlog": 3}
         [msg] = frame["messages"]
         assert (msg["telemetry_path"], msg["uptime_s"], msg["health"]) == ("hear/heartbeat", 740, HEALTH)
         crc = re.fullmatch(r"kasami\.0011223344556677\.h5\.([0-9a-f]{8})", key)

@@ -133,6 +133,23 @@ def spoolfw():
         "   0, body, cap, seqs, 8, &plan);"
         " if (n > 0) memcpy(key, plan.idempotency_key, sizeof plan.idempotency_key);"
         " return n; }\n"
+        "int w_spool(uint32_t batch_seq, uint32_t rec_seq, char *body, size_t cap, char *key){"
+        " uint8_t rec[2048]; char js[1024];"
+        " hear_push_event_t ev = {"
+        "  .device_id=\"kasami\", .node_class=\"esp32s3-i2s-gps\", .fw_version=\"test-fw\","
+        "  .uptime_s=100 + rec_seq, .event_type=\"detection_batch_ready\", .event_seq=rec_seq,"
+        "  .time_valid=1, .utc_us=1789256584000000LL + rec_seq, .clock_state=\"LOCKED\","
+        "  .sync_sigma_ns=41000, .anchor_age_us=250000, .boot_epoch_us=1789244239000000LL,"
+        "  .boot_id=\"0011223344556677\", .discontinuity_flags=0,"
+        "  .clip_basename=\"\", .dets_rows_written=rec_seq, .batch_rows=3};"
+        " int w = hear_spool_event_record_encode(&ev, rec_seq, js, sizeof js, rec, sizeof rec);"
+        " if (w <= 0) return -1;"
+        " uint32_t seqs[1]; hear_spool_batch_plan_t plan; memset(&plan, 0, sizeof plan);"
+        " int n = hear_spool_build_batch_from_records(rec, (size_t)w, \"kasami\","
+        "   \"0011223344556677\", 1789244239000000LL, \"\\\"2026-12-17T12:00:00Z\\\"\", batch_seq,"
+        "   0, body, cap, seqs, 1, &plan);"
+        " if (n > 0) memcpy(key, plan.idempotency_key, sizeof plan.idempotency_key);"
+        " return n; }\n"
         "int w_health(int with_health, int sd, uint32_t seq, uint32_t up, char *body, size_t cap,"
         " char *key, size_t key_cap){"
         " hear_push_heartbeat_t hb; memset(&hb, 0, sizeof hb);"
@@ -2452,3 +2469,43 @@ def test_a_malformed_health_block_refuses_the_item_and_stores_nothing(tmp_path, 
         status, receipt = _post_batch(addr, bad, key + "x", spoolfw)
     assert (status, receipt["counts"]["refused"], receipt["counts"]["accepted"]) == (200, 1, 0)
     assert _stored(adapter) == []
+
+
+def _fw_spool(spoolfw, batch_seq):
+    body = ctypes.create_string_buffer(8192)
+    key = ctypes.create_string_buffer(128)
+    spoolfw.w_spool.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p,
+                                ctypes.c_size_t, ctypes.c_char_p]
+    n = spoolfw.w_spool(batch_seq, batch_seq, body, len(body), key)
+    assert n > 0
+    return body.raw[:n], key.value.decode()
+
+
+def _gaps(adapter):
+    return sum(adapter.metrics._metrics["ingest_sequence_gaps_total"].samples.values())
+
+
+def _send_all(adapter, spoolfw, posts):
+    with box2_server(adapter) as addr:
+        for raw, key in posts:
+            status, receipt = _post_batch(addr, raw, key, spoolfw)
+            assert (status, [r["status"] for r in receipt["results"]]) == (200, ["accepted"])
+
+
+def test_a_lost_spool_batch_is_still_a_gap_with_health_records_between(tmp_path, spoolfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    posts = [_fw_spool(spoolfw, s) for s in range(1, 11)]
+    # numbered 11, the record would stand in for the spool batch 11 that never arrived
+    posts.append(_fw_health(spoolfw, seq=11, up=700))
+    posts.append(_fw_spool(spoolfw, 12))
+    _send_all(adapter, spoolfw, posts)
+    assert _gaps(adapter) == 1
+
+
+def test_twin_lost_health_records_are_not_gaps(tmp_path, spoolfw):
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD(), batch_audio="refuse")
+    posts = [_fw_spool(spoolfw, s) for s in range(1, 4)]
+    posts += [_fw_health(spoolfw, seq=1, up=700), _fw_health(spoolfw, seq=9, up=1180)]  # 2..8 lost
+    posts += [_fw_spool(spoolfw, s) for s in range(4, 7)]
+    _send_all(adapter, spoolfw, posts)
+    assert _gaps(adapter) == 0
