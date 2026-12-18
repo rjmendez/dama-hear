@@ -201,6 +201,13 @@ Before this change, nyquist lost 1-2 seconds of audio in every 30 s health inter
 
 `sd_jobs` also reports `inline` and the scene queue: rows waiting, the most ever waiting, buffers written in place because they filled inside a long handler (`direct`), and rows dropped because a buffer filled while a card job ran (`drop`).
 
+Every node sends a **health record** to hear_rx every 60 s, with or without an SD card (dama-hear#316). The first goes 15 s after boot.
+- It is the heartbeat body plus a `health` block: `sd`, `drop_s`, `drop_samples`, `heap_free`, `heap_min`, `loop_max_ms` and `gps_sats`. No audio.
+- It goes as a one-message batch on the spool's path (`/v1/ingest/batches`), with batch id `<node>-<boot>-h<n>`.
+- It is not spooled and not retried: the next record supersedes a lost one.
+
+hear_rx stores it as a `heartbeat` event with `payload.health`. So a quiet node is never silent on the hub for 300 s, and a node with no card shows its time quality there. `/status health_rx` counts records sent and failed, with the last HTTP code.
+
 ⚠️**Three headers changed in this build**, so the first boot after flashing rolls `dets.csv`,
 `health.csv` and `scene.csv` aside to their `-prev.csv` names. `csv_open` does `SD.remove(prev)`
 *first*, so an existing `-prev.csv` is destroyed rather than chained. **Pull the card's files before

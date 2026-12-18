@@ -3634,7 +3634,19 @@ def validate_heartbeat_payload(payload: Any) -> Dict[str, Any]:
         wifi = _require_object(body.get("wifi"), "wifi")
         if wifi.get("rssi_dbm") is not None:
             _require_int(wifi, "rssi_dbm")
+    if "health" in body:
+        # The periodic health record (dama-hear#316): optional, but whole when sent -- a partial
+        # block would read on the hub as a node with no drops or no card.
+        health = _require_object(body.get("health"), "health")
+        _require_bool(health, "sd")
+        for key in HEALTH_INT_FIELDS:
+            if _require_int(health, key) < 0:
+                raise RequestError(f"health.{key} must not be negative")
     return body
+
+
+# The health block's counters (firmware/hear_node/hear_push_payload.h hear_push_health_t).
+HEALTH_INT_FIELDS = ("drop_s", "drop_samples", "heap_free", "heap_min", "loop_max_ms", "gps_sats")
 
 
 def validate_event_payload(payload: Any) -> Dict[str, Any]:
@@ -3673,6 +3685,8 @@ def translate_legacy_batch_item(item: Any, *, frame: Mapping[str, Any], credenti
             "counters": checked["counters"],
             "legacy": checked,
         }
+        if "health" in checked:
+            payload["health"] = checked["health"]
     elif telemetry_path == "hear/event":
         if translated.get("event_type") == "dets":
             translated["event_type"] = "detection_batch_ready"
