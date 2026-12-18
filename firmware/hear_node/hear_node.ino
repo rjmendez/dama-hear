@@ -959,6 +959,11 @@ static bool nmea_gga_position(const char *s) {
   if (!field[6][0] || *end || fix < 0 || fix > INT_MAX) return false;
   long sats = strtol(field[7], &end, 10);
   if (!field[7][0] || *end || sats < 0 || sats > INT_MAX) return false;
+  // Fix and satellites stand on their own: a receiver with no fix sends GGA with its position,
+  // HDOP and heights EMPTY ("$GPGGA,023018.000,,,,,0,00,,,M,,M,,*.."), so taking them only with a
+  // whole position left gps_fix/gps_sats at the last fixed epoch's values after the fix was
+  // lost -- /status, the 30 s log and the health record then reported a fix that was gone.
+  gps_fix = (int)fix; gps_sats = (int)sats;
   double lat_raw = strtod(field[2], &end);
   if (!field[2][0] || *end || !isfinite(lat_raw) || (field[3][0] != 78 && field[3][0] != 83) || field[3][1]) return false;
   double lon_raw = strtod(field[4], &end);
@@ -981,7 +986,6 @@ static bool nmea_gga_position(const char *s) {
   pos_lat_e7 = field[3][0] == 83 ? -(int32_t)lat_e7 : (int32_t)lat_e7;
   pos_lon_e7 = field[5][0] == 87 ? -(int32_t)lon_e7 : (int32_t)lon_e7;
   pos_hmsl_mm = (int32_t)hmsl; pos_hell_mm = (int32_t)hell; pos_hacc_mm = (uint32_t)hacc; pos_vacc_mm = 0;
-  gps_fix = (int)fix; gps_sats = (int)sats;
   if (gps_fix >= 1 && pos_hacc_mm && pos_hacc_mm < POS_HACC_MAX_MM) {
     pos_sum_lat += (double)pos_lat_e7; pos_sum_lon += (double)pos_lon_e7;
     pos_sum_hell += (double)pos_hell_mm; pos_sum_hmsl += (double)pos_hmsl_mm; pos_n++;
