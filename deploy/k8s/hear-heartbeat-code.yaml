@@ -1,5 +1,5 @@
 # kubectl apply --server-side --force-conflicts -f deploy/k8s/hear-heartbeat-code.yaml
-# apply-mode server: 515533 B serialised; 515798 B of annotations against a 262144 B cap.
+# apply-mode server: 518111 B serialised; 518376 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-heartbeat
   annotations:
-    dama-hear/commit: '2f65d88'
-    dama-hear/source-sha256: '8d8b6cf51b1074e456555d9802ead808854fa14ca02cc426510215438c8e20ae'
+    dama-hear/commit: '9c27ddf'
+    dama-hear/source-sha256: 'f0ec04db643f0011f2d44c7a41a323b40dc2f82b7fb47125aea0e538c27ec550'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: server
-    dama-hear/serialised-bytes: '515533'
+    dama-hear/serialised-bytes: '518111'
 data:
   hear__init__.py: |
     
@@ -422,6 +422,7 @@ data:
     
     import hashlib
     import json
+    import math
     import os
     import re
     import shutil
@@ -558,6 +559,24 @@ data:
     
     def store_path(root: str, day: str, node: str, basename: str) -> str:
         return os.path.join(clips_dir(root), day, node, basename)
+    
+    
+    def date_from_capture(path: str, captured_utc_s: Optional[float], now: float) -> Optional[float]:
+        """Set a stored WAV's mtime to its capture time, so `expire` ages it from capture.
+    
+        `expire` judges age by file mtime, and a fresh write is stamped with ARRIVAL. A clip uploaded
+        or drained an hour after it was captured would then outlive the owner's 24 h maximum by that
+        hour. With a capture time the file is back-dated to it (never forward: a capture stamp ahead
+        of `now` is clamped to `now`, so it can only make the clip look older). Without one -- None,
+        not a finite positive number -- the file keeps its arrival mtime. Returns the mtime set, or
+        None when nothing was changed.
+        """
+        if (not isinstance(captured_utc_s, (int, float)) or isinstance(captured_utc_s, bool)
+                or not math.isfinite(captured_utc_s) or captured_utc_s <= 0):
+            return None
+        t = min(float(captured_utc_s), float(now))
+        os.utime(path, (t, t))
+        return t
     
     
     def index_path(root: str) -> str:
@@ -835,6 +854,9 @@ data:
                extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, Any]:
         """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
     
+        The mtime is the clip's capture time when its writer knew it (`date_from_capture`), else its
+        arrival.
+    
         The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
         Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
         A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
@@ -880,7 +902,8 @@ data:
         t_start/t_end and a record_key that joins it to its sketch and its scene rows; an unanchored
         one carries none of that and joins to nothing. Sorting unanchored last paid the whole cap out
         of the joinable clips and protected the ones with the least recoverable context. Within
-        `unanchored` the order is mtime -- a measured arrival time, not a day guessed from nothing.
+        `unanchored` the order is mtime -- arrival, or the capture time `date_from_capture` set --
+        not a day guessed from nothing.
         """
         if f["day"] == "unanchored":
             return (0, f["mtime"], f["node"], f["basename"])
@@ -2768,6 +2791,7 @@ data:
         "clip_key_mismatch",
         "device_identity_mismatch",
         "upload_source_unknown",
+        "captured_utc_invalid",
         "clip_bytes_incomplete",
         "clip_sha256_mismatch",
         "clip_not_riff",
@@ -2888,6 +2912,12 @@ data:
             return "clip_key_mismatch"
         if declared != upload_id(str(body["node"]), str(body["boot"]), sample):
             return "clip_key_mismatch"
+        # Optional: the clip's anchored capture time, UTC microseconds. The receiver ages the stored
+        # clip from it (24 h from capture, not from arrival); absent means unknown, aged from arrival.
+        if "captured_utc_us" in body:
+            captured = body["captured_utc_us"]
+            if not isinstance(captured, int) or isinstance(captured, bool) or captured <= 0:
+                return "captured_utc_invalid"
         return None
     
     
@@ -5776,6 +5806,7 @@ data:
     import json
     import logging
     import os
+    import math
     from pathlib import Path
     import re
     import shutil
@@ -7728,8 +7759,15 @@ data:
             anchored = bool(clock.get("valid") is True and observed is not None)
             ts_utc_s = observed.timestamp() if anchored and observed is not None else None
             utc_us = int(round(ts_utc_s * 1_000_000.0)) if ts_utc_s is not None else 0
+            # What the stored WAV is aged from: the upload's capture time, else the anchored
+            # observed_at, else nothing (aged from arrival).
+            captured = payload.get("captured_utc_s")
+            if not (isinstance(captured, (int, float)) and not isinstance(captured, bool)
+                    and math.isfinite(captured) and captured > 0):
+                captured = ts_utc_s
             return {
                 "clip": clip_name,
+                "captured_utc_s": captured,
                 "parts": parts,
                 "node": node,
                 "body": self._audio_bytes(payload, clip_name),
@@ -7778,6 +7816,7 @@ data:
                 fh.write(clip["body"])
                 fh.flush()
                 os.fsync(fh.fileno())
+            clip_store.date_from_capture(tmp, clip.get("captured_utc_s"), time.time())
             os.replace(tmp, full)
             return os.path.relpath(full, self.pool_root)
     
@@ -8411,7 +8450,7 @@ data:
             if existing is not None:
                 same = all(existing.get(key) == body.get(key) for key in (
                     "device_id", "node", "boot", "sample", "clip_basename",
-                    "clip_bytes", "chunk_bytes", "upload_source", "upload_id",
+                    "clip_bytes", "chunk_bytes", "upload_source", "upload_id", "captured_utc_us",
                 ))
                 if not same:
                     raise ProblemDetailError(status=409, code="idempotency_conflict",
@@ -8434,6 +8473,7 @@ data:
                 "expected_chunks": expected_chunks,
                 "upload_source": str(body["upload_source"]),
                 "upload_id": upload_id,
+                "captured_utc_us": body.get("captured_utc_us"),
                 "state": CU.STATE_OPEN,
                 "chunks": {},
                 "bytes_received": 0,
@@ -8635,6 +8675,10 @@ data:
                     "cursor": "clip-upload:%s" % str(meta["upload_id"]),
                 },
             }
+            captured = meta.get("captured_utc_us")
+            if isinstance(captured, int) and not isinstance(captured, bool) and captured > 0:
+                # The node's anchored capture time: the stored clip is aged from it, not from arrival.
+                envelope["payload"]["captured_utc_s"] = captured / 1_000_000.0
             envelope["event_id"] = EV.derive_event_id(envelope)
             return envelope
     

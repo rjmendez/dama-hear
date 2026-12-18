@@ -1,5 +1,5 @@
 # kubectl apply -f deploy/k8s/hear-tag-code.yaml
-# apply-mode client: 193796 B serialised; 194061 B of annotations against a 262144 B cap.
+# apply-mode client: 194979 B serialised; 195244 B of annotations against a 262144 B cap.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,11 +8,11 @@ metadata:
   labels:
     app: hear-tag
   annotations:
-    dama-hear/commit: '3cb259d'
-    dama-hear/source-sha256: '1e66d92a1a29e852949fec34f7c94e247e2d6d30b07d5e517f1af83bff45881f'
+    dama-hear/commit: '9c27ddf'
+    dama-hear/source-sha256: '6a56b8fb8555ec14bcff5ce537efc5dca718ec17174cea28544328a108b849ae'
     dama-hear/generated-by: deploy/k8s/gen_configmap.py
     dama-hear/apply-mode: client
-    dama-hear/serialised-bytes: '193796'
+    dama-hear/serialised-bytes: '194979'
 data:
   hear__init__.py: |
     
@@ -289,6 +289,7 @@ data:
     
     import hashlib
     import json
+    import math
     import os
     import re
     import shutil
@@ -425,6 +426,24 @@ data:
     
     def store_path(root: str, day: str, node: str, basename: str) -> str:
         return os.path.join(clips_dir(root), day, node, basename)
+    
+    
+    def date_from_capture(path: str, captured_utc_s: Optional[float], now: float) -> Optional[float]:
+        """Set a stored WAV's mtime to its capture time, so `expire` ages it from capture.
+    
+        `expire` judges age by file mtime, and a fresh write is stamped with ARRIVAL. A clip uploaded
+        or drained an hour after it was captured would then outlive the owner's 24 h maximum by that
+        hour. With a capture time the file is back-dated to it (never forward: a capture stamp ahead
+        of `now` is clamped to `now`, so it can only make the clip look older). Without one -- None,
+        not a finite positive number -- the file keeps its arrival mtime. Returns the mtime set, or
+        None when nothing was changed.
+        """
+        if (not isinstance(captured_utc_s, (int, float)) or isinstance(captured_utc_s, bool)
+                or not math.isfinite(captured_utc_s) or captured_utc_s <= 0):
+            return None
+        t = min(float(captured_utc_s), float(now))
+        os.utime(path, (t, t))
+        return t
     
     
     def index_path(root: str) -> str:
@@ -702,6 +721,9 @@ data:
                extra: Optional[Callable[[str, float], bool]] = None) -> Dict[str, Any]:
         """Delete every stored WAV (and abandoned `*.tmp`) older than `max_age_s` by file mtime.
     
+        The mtime is the clip's capture time when its writer knew it (`date_from_capture`), else its
+        arrival.
+    
         The age rule next to `prune`'s byte rule: no clip outlives `max_age_s`, whatever the cap.
         Like `prune`, only audio goes; the index row survives and gains `audio_expired_at`.
         A file that cannot be removed is counted in `failed`, so a caller can refuse new audio
@@ -747,7 +769,8 @@ data:
         t_start/t_end and a record_key that joins it to its sketch and its scene rows; an unanchored
         one carries none of that and joins to nothing. Sorting unanchored last paid the whole cap out
         of the joinable clips and protected the ones with the least recoverable context. Within
-        `unanchored` the order is mtime -- a measured arrival time, not a day guessed from nothing.
+        `unanchored` the order is mtime -- arrival, or the capture time `date_from_capture` set --
+        not a day guessed from nothing.
         """
         if f["day"] == "unanchored":
             return (0, f["mtime"], f["node"], f["basename"])
