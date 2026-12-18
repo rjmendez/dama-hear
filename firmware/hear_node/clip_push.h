@@ -266,8 +266,10 @@ static inline int hear_clip_json_str(const char *body, size_t len, const char *k
 //   - complete, 2xx, "state":"promoted": the receiver keeps it.
 //   - complete, 2xx, "state":"purged" with "reason":"SPEECH_DETECTED": it held speech and was
 //     destroyed there with a receipt, so the card copy must go too.
-//   - init, 409 with "code" clip_key_already_stored or clip_key_purged: the receiver already
-//     settled this clip_key. Any other 409 (idempotency_conflict stores nothing) is not proof.
+//   - init, 409 with "code" clip_key_already_stored: the receiver already keeps this clip_key.
+//   - init, 409 with "code" clip_key_purged and "purge_reason":"SPEECH_DETECTED": it was purged
+//     there for speech. Purged for any other (fail-closed) reason, or no reason given: kept.
+//   Any other 409 (idempotency_conflict stores nothing) is not proof.
 // Everything else keeps the clip on the card, under the 24 h expiry: a purge for a fail-closed
 // reason (vad_inference_error, clip_not_canonical_wav, ...), refused or skipped, a 503 because the
 // speech check is unavailable, a refused chunk, a connect failure.
@@ -280,7 +282,11 @@ static inline int hear_clip_sd_settled(int phase, int code, const char *body, si
     return hear_clip_json_str(body, len, "reason", v, sizeof v) &&
            strcmp(v, "SPEECH_DETECTED") == 0;
   }
-  if (phase == 0 && code == 409 && hear_clip_json_str(body, len, "code", v, sizeof v))
-    return strcmp(v, "clip_key_already_stored") == 0 || strcmp(v, "clip_key_purged") == 0;
+  if (phase == 0 && code == 409 && hear_clip_json_str(body, len, "code", v, sizeof v)) {
+    if (strcmp(v, "clip_key_already_stored") == 0) return 1;
+    if (strcmp(v, "clip_key_purged") != 0) return 0;
+    return hear_clip_json_str(body, len, "purge_reason", v, sizeof v) &&
+           strcmp(v, "SPEECH_DETECTED") == 0;
+  }
   return 0;
 }

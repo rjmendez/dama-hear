@@ -126,7 +126,10 @@ only as bounded refusal evidence without audio exposure.
 
 A `purged` clip key is terminal. A later init for the same `upload_id` is refused with
 `clip_key_purged`, preventing a node retry loop from re-uploading human speech after the system
-has destroyed it.
+has destroyed it. The 409 problem document carries `purge_reason`: the reason recorded in that
+clip key's first purge receipt, `SPEECH_DETECTED` or a fail-closed reason such as
+`vad_inference_error`. A node holding the clip on its card deletes its copy only for
+`SPEECH_DETECTED`; for a fail-closed purge it keeps the clip until its 24 h expiry.
 
 ## Mixed-version behavior
 

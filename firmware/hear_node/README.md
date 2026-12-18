@@ -551,7 +551,8 @@ touched. `/status` `clips.expired`, `clips.expired_unknown` (deleted with no kno
 - The card copy is deleted only when the answer settles the clip (`hear_clip_sd_settled`, which reads the response body):
   - a 2xx to `complete` whose `state` is `promoted`;
   - a 2xx to `complete` whose `state` is `purged` with `reason` `SPEECH_DETECTED`;
-  - a 409 to `init` whose `code` is `clip_key_already_stored` or `clip_key_purged`.
+  - a 409 to `init` whose `code` is `clip_key_already_stored`;
+  - a 409 to `init` whose `code` is `clip_key_purged` with `purge_reason` `SPEECH_DETECTED`. A clip purged fail-closed stays on the card until the 24 h expiry.
 - Every other answer keeps the clip on the card. That covers:
   - a purge for a fail-closed reason (`vad_inference_error`, `clip_not_canonical_wav`, ...);
   - `refused` or `skipped`;

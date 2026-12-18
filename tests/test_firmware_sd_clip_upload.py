@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from hear import clips as CL
+from tools import hear_heartbeat_receiver as HR
 from hear.privacy import purge as PP
 from tests.test_hear_rx_box2 import (NODE, BOOT, TOKEN, FwClip, _adapter, _noise_clip,
                                      _speech_clip, box2_server, clipfw)  # noqa: F401
@@ -547,7 +548,7 @@ def test_an_idempotency_conflict_at_init_is_not_proof_and_keeps_the_clip(tmp_pat
     assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044)
 
 
-def test_a_clip_key_the_receiver_purged_is_a_409_and_is_deleted(tmp_path, fwlib):
+def test_a_clip_key_the_receiver_purged_for_speech_is_a_409_and_is_deleted(tmp_path, fwlib):
     speech = _speech_clip()
     adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
     with box2_server(adapter) as addr:
@@ -557,27 +558,31 @@ def test_a_clip_key_the_receiver_purged_is_a_409_and_is_deleted(tmp_path, fwlib)
         again = Node(_copy_so(fwlib, tmp_path / "fw2"), tmp_path / "card2", addr)
         again.put(_name(240479181), speech)
         again.run()
-    assert [(st, json.loads(body)["code"]) for st, body in again.answers] == [
-        (409, "clip_key_purged")]
+    assert [(st, json.loads(body)["code"], json.loads(body)["purge_reason"])
+            for st, body in again.answers] == [(409, "clip_key_purged", "SPEECH_DETECTED")]
     assert again.on_card() == []
     assert again.stats() == dict(STAT0, gone=1, deleted=1, removes=1)
 
 
 # --------------------------------------------------------------- purged, but not for speech
 
-def test_a_clip_purged_fail_closed_stays_on_the_card(tmp_path, fwlib):
-    wav = bytearray(_noise_clip())
-    wav[22] = 2                                         # header says stereo: not canonical
-    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+def test_a_clip_purged_fail_closed_stays_on_the_card_through_the_retry(tmp_path, fwlib):
+    # the receiver's own stand-in for a detector that faults on every clip
+    adapter = _adapter(tmp_path, vad=HR._UnavailableVad("test", "detector fault"))
     with box2_server(adapter) as addr:
         node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card", addr)
-        node.put(_name(240479182), bytes(wav))
-        node.run()
+        node.put(_name(240479182), _noise_clip())
+        end = node.run()
+        status, body = node.answers[-1]
+        done = json.loads(body)
+        assert (status, done["state"], done["reason"]) == (200, "purged", "vad_inference_error")
+        node.run(start_ms=end + RETRY_MS)               # the next try: init now answers 409
     status, body = node.answers[-1]
-    done = json.loads(body)
-    assert (status, done["state"], done["reason"]) == (200, "purged", "clip_not_canonical_wav")
+    refused = json.loads(body)
+    assert (status, refused["code"], refused["purge_reason"]) == (
+        409, "clip_key_purged", "vad_inference_error")
     assert node.on_card() == [_name(240479182)]
-    assert node.stats() == dict(STAT0, kept=1, next=1, q_n=1, used_b=480044, card_reads=15)
+    assert node.stats() == dict(STAT0, kept=2, next=1, q_n=1, used_b=480044, card_reads=15)
 
 
 # --------------------------------------------------------------- age: only young clips go up
@@ -621,11 +626,16 @@ def test_twin_a_clip_59_minutes_old_is_sent(tmp_path, fwlib):
     (2, 409, '{"code":"clip_key_already_stored"}', 0),
     (2, 503, '{"code":"clip_complete_failed"}', 0),
     (0, 409, '{"code":"clip_key_already_stored"}', 1),
-    (0, 409, '{"code":"clip_key_purged"}', 1),
+    (0, 409, '{"code":"clip_key_purged","purge_reason":"SPEECH_DETECTED"}', 1),
+    (0, 409, '{"code":"clip_key_purged","purge_reason":"vad_inference_error"}', 0),
+    (0, 409, '{"code":"clip_key_purged","purge_reason":"NOT_SCORED"}', 0),
+    (0, 409, '{"code":"clip_key_purged","purge_reason":null}', 0),
+    (0, 409, '{"code":"clip_key_purged"}', 0),
+    (0, 409, '{"code":"idempotency_conflict","purge_reason":"SPEECH_DETECTED"}', 0),
     (0, 409, '{"code":"idempotency_conflict"}', 0),
     (0, 409, '', 0),
     (0, 201, '{"state":"promoted"}', 0),
-    (1, 409, '{"code":"clip_key_purged"}', 0),
+    (1, 409, '{"code":"clip_key_purged","purge_reason":"SPEECH_DETECTED"}', 0),
 ])
 def test_what_settles_a_card_clip(fwlib, tmp_path, phase, code, body, settled):
     lib = ctypes.CDLL(str(_copy_so(fwlib, tmp_path / "fw")))
