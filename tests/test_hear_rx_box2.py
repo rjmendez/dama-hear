@@ -17,6 +17,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -1970,8 +1971,11 @@ def test_auto_without_silero_refuses_clips_instead_of_falling_back(tmp_path, cli
     with box2_server(adapter) as addr:
         status, body = clip.init(addr)
     assert (status, body["code"]) == (503, "speech_check_unavailable")
-    assert adapter.privacy_health()["speech_check"]["error"] == (
-        "BatchPromotionError: auto resolved to band_energy_fallback_v1, not Silero")
+    # The auto engine now refuses at load (hear/privacy/purge.py), before any fallback exists to
+    # resolve to; the reason it gives depends only on what is missing (onnxruntime or the model).
+    err = adapter.privacy_health()["speech_check"]["error"]
+    assert re.fullmatch(r"PurgeError: the auto engine needs Silero and it is not installed here "
+                        r"\(.+\); refusing rather than falling back to band_energy", err), err
     assert _files(tmp_path / "raw") == []
 
 

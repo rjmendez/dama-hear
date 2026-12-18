@@ -78,10 +78,12 @@ DEFAULT_MODEL_PATH = "models/silero_vad.onnx"
 #: Below this RMS a window is digital silence and is scored zero without further analysis.
 SILENCE_RMS = 1e-5
 
-#: Contract §4.1. Proposed defaults, not measured on this fleet's clips.
-DEFAULT_THRESHOLD = 0.50
+#: Contract §4.1. 0.10 is the BMA360 rule (`speech_p >= 0.10` is a voice) and is the SAME number
+#: purge.DEFAULT_THRESHOLD carries: a clip is speech when one frame reaches it. Not tuned on this
+#: fleet's clips; chosen for destruction, not recall.
+DEFAULT_THRESHOLD = 0.10
 NEG_THRESHOLD_MARGIN = 0.15
-DEFAULT_MIN_SPEECH_MS = 250.0
+DEFAULT_MIN_SPEECH_MS = 0.0
 DEFAULT_MIN_SILENCE_MS = 300.0
 DEFAULT_SPEECH_PAD_MS = 30.0
 
@@ -95,8 +97,8 @@ DEFAULT_SPEECH_PAD_MS = 30.0
 #: is fooled into calling a synthesised buzz a human voice. Chasing 0.50 here means cranking the
 #: signal to near-clipping amplitude, which passes by distortion rather than by the window being
 #: right, and would silently re-break if this file's canary formula ever changed. This constant
-#: gates `verify_window_contract()` only; `DEFAULT_THRESHOLD` (0.50), the number field clips are
-#: actually judged against, is untouched and was proven separately against real speech.
+#: gates `verify_window_contract()` only; `DEFAULT_THRESHOLD` (0.10), the number field clips are
+#: actually judged against, is the BMA360 voice rule and lower than this canary bound.
 CANARY_MIN_PROB = 0.30
 CANARY_DEGENERATE_MAX_PROB = 0.1
 
@@ -885,8 +887,8 @@ def load_vad(threshold: float = DEFAULT_THRESHOLD,
              session: Any = None) -> SileroDetector:
     """The real Silero engine, verified, or `ModelUnavailable` -- never the fallback in disguise.
 
-    `purge.load_vad("auto")` falls back to its own `BandEnergyVAD` when this raises, and writes
-    that engine's name on the receipt. Returning the synthetic scorer here instead would put
+    `purge.load_vad("auto")` turns this into a `PurgeError` and the caller refuses the clip; it
+    does not fall back. Returning the synthetic scorer here instead would put
     "silero" on a receipt that Silero never saw, which is the one lie this pipeline cannot
     tolerate. The window canary (§2.4) runs before the detector is handed over.
     """
