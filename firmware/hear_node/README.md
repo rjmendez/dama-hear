@@ -553,6 +553,28 @@ deletions; one sweep every 10 min. Nothing outside `/clips`, and nothing there t
 touched. `/status` `clips.expired`, `clips.expired_unknown` (deleted with no known time) and
 `clips.expiry` (`wait_time`, `reading`, `deciding`, `idle`).
 
+**Card clips go to the receiver's speech check.** A card node uploads each clip on its card to the push clip routes, the same ones a cardless node uses, with `upload_source` `sd`. Its identity is the same `(node, boot, sample)` a ring push of that window would have had.
+- The receiver scores each clip for speech before keeping anything. A clip with speech is purged there, with a receipt.
+- The card copy is deleted only when the answer settles the clip (`hear_clip_sd_settled`, which reads the response body):
+  - a 2xx to `complete` whose `state` is `promoted`;
+  - a 2xx to `complete` whose `state` is `purged` with `reason` `SPEECH_DETECTED`;
+  - a 409 to `init` whose `code` is `clip_key_already_stored`;
+  - a 409 to `init` whose `code` is `clip_key_purged` with `purge_reason` `SPEECH_DETECTED`. A clip purged fail-closed stays on the card until the 24 h expiry.
+- Every other answer keeps the clip on the card. That covers:
+  - a purge for a fail-closed reason (`vad_inference_error`, `clip_not_canonical_wav`, ...);
+  - `refused` or `skipped`;
+  - any other 409, such as `idempotency_conflict`, which stores nothing;
+  - a 503 because the speech check is unavailable;
+  - a refused chunk or a transport failure.
+
+  The next try waits 60 s, and the 24 h expiry above still applies to a kept clip.
+- Only clips under 1 h old are sent (`HEAR_SDCLIP_MAX_AGE_US`, decided by `ce_young` in `clip_expiry.h`). The age comes from the clip's `dets` row, or for the running boot from its sample. The node's clock must be anchored.
+  - The receiver ages a stored clip from its arrival, so a clip sent at 23 h would exist for about 47 h in all.
+  - An older clip, or one of unknown age, stays on the card until the 24 h expiry deletes it.
+- Uploads run only when no detection is waiting to be cut, one request per `loop()` pass. Each 32 KiB chunk is read on the transport task.
+- Other nodes' clips and legacy names are never sent.
+- `/status` `clip_push.sd` reports `ok`, `gone` (409), `kept`, `deleted`, `delete_fail`, `read_fail`, `too_old` and `next`.
+
 ### Exhaustion is visible, and a full card does not read as a quiet period
 
 `clip_written` advances **only** after the full 480 044 B has landed. Every refusal has its own

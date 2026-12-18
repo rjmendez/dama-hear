@@ -2766,7 +2766,7 @@ static bool net_run(uint8_t kind, bool (*fn)(void *), void *arg) {
 // rows (scene_q_pump), and the detection flush. Same rule as the exchanges -- loop() is parked,
 // so the job has the card and every handle to itself -- with one addition: audio_pump() still
 // runs, and scene_emit() inside it only queues while sd_job_busy is set (scene_queue_row).
-enum { SDJ_SCENE = 0, SDJ_TICK = 1, SDJ_HEALTH = 2, SDJ_DETS = 3, SDJ_KINDS = 4 };
+enum { SDJ_SCENE = 0, SDJ_TICK = 1, SDJ_HEALTH = 2, SDJ_DETS = 3, SDJ_CLIP = 4, SDJ_KINDS = 5 };
 struct SdJobStat { uint32_t n, fail, ms, max_ms, drop_samples; };
 static SdJobStat sd_job_stat[SDJ_KINDS];
 static uint32_t sd_inline_jobs = 0;
@@ -2796,7 +2796,7 @@ static bool sd_run(uint8_t kind, bool (*fn)(void *), void *arg) {
 // place because they filled, rows dropped because they filled while a card job ran).
 static void sd_status_json(char *out, size_t cap, uint32_t q_rows, uint32_t q_max,
                            uint32_t q_direct, uint32_t q_drop) {
-  static const char *const names[SDJ_KINDS] = {"scene", "tick", "health", "dets"};
+  static const char *const names[SDJ_KINDS] = {"scene", "tick", "health", "dets", "clip"};
   int n = snprintf(out, cap, "{\"inline\":%lu", (unsigned long)sd_inline_jobs);
   for (int k = 0; k < SDJ_KINDS && n > 0 && (size_t)n < cap; k++) {
     const SdJobStat &st = sd_job_stat[k];
@@ -3071,6 +3071,33 @@ static uint32_t clip_push_attempts = 0;
 static uint32_t clip_push_phase_tries = 0;
 static uint32_t clip_push_retry_at_ms = 0;
 static uint32_t clip_push_retries = 0;      // visible in /status: transient attempts absorbed
+// SD-backed upload (sdclip_*, below clip_push_step): the same session, its bytes read from a
+// clip already on the card instead of the ring. clip_push_from_sd marks such a session; no
+// detection owns it, so it never stamps a dets[] slot.
+static bool     clip_push_from_sd = false;
+static char     clip_push_sd_nm[64] = "";
+#ifndef HEAR_SDCLIP_UPLOAD
+#define HEAR_SDCLIP_UPLOAD 1
+#endif
+// After a card clip's upload does not settle, the next try (that clip's or the next one's) waits
+// this long: a receiver without its speech check answers 503 to every clip until it has one.
+#define HEAR_SDCLIP_RETRY_MS 60000UL
+static int      sdclip_i = 0;                // the next clip_q entry to try
+static uint32_t sdclip_next_ms = 0;
+static uint32_t sdclip_ok = 0;               // settled by a 2xx to complete: promoted or purged
+static uint32_t sdclip_gone = 0;             // settled by a 409: the receiver already had it
+static uint32_t sdclip_kept = 0;             // not settled: the clip stays on the card
+static uint32_t sdclip_deleted = 0, sdclip_delete_fail = 0, sdclip_read_fail = 0;
+// The last clip response's body (a status or problem document), for hear_clip_sd_settled.
+#define CLIP_PUSH_RESP_MAX 512u
+static char     clip_push_resp[CLIP_PUSH_RESP_MAX];
+static size_t   clip_push_resp_len = 0;
+// Card clips are uploaded only while younger than this (clip_expiry.h ce_young): the receiver
+// ages a clip from its arrival, so a clip uploaded at 23 h would exist for about 47 h in all.
+#define HEAR_SDCLIP_MAX_AGE_US (3600LL * 1000000LL)
+static uint32_t sdclip_too_old = 0;          // skipped: older than that, or its age unknown
+static bool sdclip_read(uint32_t off, uint32_t len);
+static void sdclip_end(int settled);
 
 
 #ifndef HEAR_PUSH_PORT
@@ -4617,6 +4644,7 @@ static bool clip_push_http_now(const char *method, const char *path, const char 
                                const char *idem_key, const char *digest_hex,
                                const uint8_t *body, size_t body_len, int *code_out) {
   boot_wdt_service();
+  clip_push_resp_len = 0; clip_push_resp[0] = 0;
   if (code_out) *code_out = -2;
   if (!sta_ok || WiFi.status() != WL_CONNECTED) return false;
   const char *push_host = push_host_runtime();
@@ -4673,12 +4701,27 @@ static bool clip_push_http_now(const char *method, const char *path, const char 
   String status_line;
   if (push_wait_response(client, HEAR_PUSH_RESPONSE_WAIT_MS))
     status_line = client.readStringUntil('\n');
-  client.stop();
   int code = -6;
   if (status_line.length() >= 12 && status_line.startsWith("HTTP/1.")) {
     code = status_line.substring(9, 12).toInt();
     if (code < 100 || code > 599) code = -7;
   }
+  // The body says what a card clip's answer means (hear_clip_sd_settled): read it when its length
+  // is declared and fits. Bounded by Content-Length, never by waiting for the close.
+  if (code > 0) {
+    long content_length = -1;
+    while (client.connected() || client.available() > 0) {
+      boot_wdt_service();
+      String line = client.readStringUntil('\n');
+      if (line == "\r" || line.length() == 0) break;
+      long cl = hear_spool_content_length(line.c_str(), line.length());
+      if (cl >= 0) content_length = cl;
+    }
+    if (content_length > 0 && (size_t)content_length < sizeof clip_push_resp)
+      clip_push_resp_len = client.readBytes(clip_push_resp, (size_t)content_length);
+  }
+  clip_push_resp[clip_push_resp_len] = 0;
+  client.stop();
   if (code_out) *code_out = code;
   return code >= 200 && code < 300;
 }
@@ -4705,6 +4748,11 @@ static bool clip_push_fill_chunk(uint32_t *out_len) {
   uint32_t off = clip_push_chunk_index * HEAR_CLIP_CHUNK_BYTES;
   uint32_t len = hear_clip_chunk_len(clip_push_chunk_index, CLIP_BYTES);
   if (!len) return false;
+  if (clip_push_from_sd) {
+    if (!sdclip_read(off, len)) return false;
+    *out_len = len;
+    return true;
+  }
   uint32_t pos = 0;
   if (off < sizeof clip_push_hdr) {
     uint32_t take = (uint32_t)sizeof clip_push_hdr - off;
@@ -4736,12 +4784,15 @@ static void clip_push_abort(uint8_t *clip_st_out, uint8_t st) {
   clip_push_busy = false;
   clip_push_fail++;
   if (clip_st_out) *clip_st_out = st;
+  if (clip_push_from_sd)
+    sdclip_end(hear_clip_sd_settled(clip_push_phase, clip_push_last_code, clip_push_resp,
+                                    clip_push_resp_len));
 }
 
 // Opens a session for one detection's window. The only new way to fail here is the one-time
 // PSRAM allocation of clip_push_stage; every other precondition (ring floor, dedupe, post-roll)
 // was already checked by the caller, identically to the SD path.
-static bool clip_push_begin(uint32_t k, uint32_t sample, uint32_t seq, uint64_t start_acq) {
+static bool clip_push_stage_ready() {
   if (!clip_push_stage) {
     clip_push_stage = (uint8_t *)heap_caps_malloc(HEAR_CLIP_CHUNK_BYTES,
                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -4753,6 +4804,12 @@ static bool clip_push_begin(uint32_t k, uint32_t sample, uint32_t seq, uint64_t 
       return false;
     }
   }
+  return true;
+}
+
+static bool clip_push_begin(uint32_t k, uint32_t sample, uint32_t seq, uint64_t start_acq) {
+  if (!clip_push_stage_ready()) return false;
+  clip_push_from_sd = false;
   snprintf(clip_push_boot, sizeof clip_push_boot, "%06lx%s",
           (unsigned long)(seq & CLIP_SEQ_MASK), clip_rand);
   hear_clip_upload_id(node_id, clip_push_boot, sample, clip_push_upload_id);
@@ -4789,8 +4846,9 @@ static void clip_push_step() {
   // the very next one -- clip_push_retry_at_ms is 0 (i.e. already due) the rest of the time.
   if (clip_push_retry_at_ms && (int32_t)(millis() - clip_push_retry_at_ms) < 0) return;
   Det &d = dets[clip_push_k % det_cap];
-  // The slot could have been recycled under us, same guard the SD path uses.
-  bool mine = (d.sample == clip_push_at_sample);
+  // The slot could have been recycled under us, same guard the SD path uses. A card clip's upload
+  // belongs to no detection.
+  bool mine = !clip_push_from_sd && (d.sample == clip_push_at_sample);
   uint8_t *st_out = mine ? &d.clip_st : NULL;
   int code = 0;
   bool ok;
@@ -4799,7 +4857,9 @@ static void clip_push_step() {
       char body[HEAR_CLIP_INIT_BODY_MAX];
       int bn = hear_clip_init_body(node_id, node_id, clip_push_boot, clip_push_at_sample,
                                    clip_push_basename, CLIP_BYTES, HEAR_CLIP_CHUNK_BYTES,
-                                   HEAR_CLIP_UPLOAD_SOURCE_RING, clip_push_upload_id,
+                                   clip_push_from_sd ? HEAR_CLIP_UPLOAD_SOURCE_SD
+                                                     : HEAR_CLIP_UPLOAD_SOURCE_RING,
+                                   clip_push_upload_id,
                                    body, sizeof body);
       if (bn < 0) { clip_push_init_fail++; clip_push_abort(st_out, CLIP_FAIL); return; }
       char idem_key[HEAR_CLIP_IDEMPOTENCY_KEY_MAX];
@@ -4825,7 +4885,8 @@ static void clip_push_step() {
     case CLIP_PUSH_CHUNK: {
       uint32_t len = 0;
       if (!clip_push_fill_chunk(&len)) {
-        clip_push_ring_lost++; clip_push_abort(st_out, CLIP_RING); return;
+        if (clip_push_from_sd) sdclip_read_fail++; else clip_push_ring_lost++;
+        clip_push_abort(st_out, CLIP_RING); return;
       }
       // Fold into the whole-clip digest exactly once per chunk index, no matter how many HTTP
       // attempts that index takes -- see clip_push_hashed_chunk_index's comment.
@@ -4874,9 +4935,17 @@ static void clip_push_step() {
         clip_push_complete_fail++;
         clip_push_fail++;
         if (mine) d.clip_st = CLIP_FAIL;
+        if (clip_push_from_sd)
+          sdclip_end(hear_clip_sd_settled(CLIP_PUSH_COMPLETE, code, clip_push_resp,
+                                          clip_push_resp_len));
         return;
       }
       clip_push_ok++;
+      if (clip_push_from_sd) {     // already counted when it was written
+        sdclip_end(hear_clip_sd_settled(CLIP_PUSH_COMPLETE, code, clip_push_resp,
+                                        clip_push_resp_len));
+        return;
+      }
       clip_written++;               // resolved, the same meaning this counter has for a card write
       push_mark_clip_written(clip_push_basename);
       clip_last_sample = clip_push_at_sample; clip_have_last = true;
@@ -4885,6 +4954,112 @@ static void clip_push_step() {
     }
   }
 }
+
+// ---------------------------------------------------------------- SD clip upload
+// A card node's clips used to leave the card only when hear-drain pulled them. Each one now goes
+// to the receiver on the same push routes a cardless node uses (upload_source "sd"), where it is
+// scored for speech before anything keeps it: a clip with speech is purged there with a receipt,
+// and a receiver that cannot score answers 503 and keeps nothing. The card copy is deleted only
+// once the answer settles the clip (hear_clip_sd_settled: promoted, purged for speech, or a 409
+// saying the receiver already settled that clip_key). Every other outcome leaves it on the card,
+// and the 24 h expiry (clip_expiry_tick) still deletes it there. Only clips under
+// HEAR_SDCLIP_MAX_AGE_US old are sent.
+// Uploads run only when no detection is waiting to be cut (clip_pump), one request per pass.
+
+// One chunk of the card clip in flight into clip_push_stage, read on the transport task
+// (sd_run) like every other card job, so loop() keeps the microphone drained meanwhile.
+static bool sdclip_read(uint32_t off, uint32_t len) {
+  struct R { uint32_t off, len; } r = {off, len};
+  return sd_run(SDJ_CLIP, [](void *v) -> bool {
+    R *x = (R *)v;
+    char path[80]; snprintf(path, sizeof path, CLIP_DIR "/%s", clip_push_sd_nm);
+    File f = SD.open(path, FILE_READ);
+    if (!f) return false;
+    bool ok = f.size() == CLIP_BYTES && f.seek(x->off) &&
+              f.read(clip_push_stage, x->len) == (size_t)x->len;
+    f.close();
+    return ok;
+  }, &r);
+}
+
+// The upload of clip_push_sd_nm ended. Settled: delete the card copy and its clip_q entry (looked
+// up by name: an expiry sweep or an eviction may have moved or removed it meanwhile). Not settled:
+// keep it, move on to the next clip, and wait HEAR_SDCLIP_RETRY_MS before the next try.
+static void sdclip_end(int settled) {
+  clip_push_from_sd = false;
+  clip_push_busy = false;
+  if (!settled) {
+    sdclip_kept++;
+    sdclip_i++;
+    sdclip_next_ms = millis() + HEAR_SDCLIP_RETRY_MS;
+    return;
+  }
+  if (clip_push_phase == CLIP_PUSH_COMPLETE) sdclip_ok++;
+  else sdclip_gone++;
+  for (int i = 0; i < clip_q_n; i++) {
+    if (strcmp(clip_q[i].nm, clip_push_sd_nm) != 0) continue;
+    if (!clip_remove(clip_q[i].nm)) { sdclip_delete_fail++; sdclip_i = i + 1; return; }
+    sdclip_deleted++;
+    clip_used_b -= clip_q[i].size < clip_used_b ? clip_q[i].size : clip_used_b;
+    memmove(clip_q + i, clip_q + i + 1, sizeof(ClipEnt) * (size_t)(clip_q_n - i - 1));
+    clip_q_n--;
+    clip_q_gen++;               // an expiry sweep in progress restarts on the new list
+    if (sdclip_i > i) sdclip_i--;
+    return;
+  }
+}
+
+// Opens the upload of the next card clip, from sdclip_i on. False when there is nothing to do.
+static bool sdclip_begin() {
+  if (!HEAR_SDCLIP_UPLOAD || !sd_ok || clip_busy || clip_push_busy || sd_streaming) return false;
+  if (!clip_q_n || (int32_t)(millis() - sdclip_next_ms) < 0) return false;
+  if (!sta_ok || WiFi.status() != WL_CONNECTED || !push_host_runtime()[0] ||
+      !push_token_runtime()[0]) return false;
+  if (sdclip_i >= clip_q_n) sdclip_i = 0;
+  const ClipEnt &c = clip_q[sdclip_i];
+  char boot[CLIP_BOOT_HEX + 1];
+  uint32_t sample = 0;
+  if (c.size != CLIP_BYTES || !hear_clip_sd_name(c.nm, node_id, boot, &sample)) {
+    sdclip_i++;                 // not this firmware's clip of this node: hear-drain's, not ours
+    return false;
+  }
+  int64_t now = 0;
+  bool time_ok = ce_time_now(&now);
+  int tb = ce_this_boot(c.nm, clip_rand);
+  if (!ce_young(time_ok ? 1 : 0, now, tb, c.utc, tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0,
+                HEAR_SDCLIP_MAX_AGE_US)) {
+    sdclip_too_old++;           // too old to send, or its age not yet known: the card keeps it
+    sdclip_i++;
+    return false;
+  }
+  if (!clip_push_stage_ready()) return false;
+  snprintf(clip_push_sd_nm, sizeof clip_push_sd_nm, "%s", c.nm);
+  snprintf(clip_push_boot, sizeof clip_push_boot, "%s", boot);
+  snprintf(clip_push_basename, sizeof clip_push_basename, "%s", c.nm);
+  hear_clip_upload_id(node_id, clip_push_boot, sample, clip_push_upload_id);
+  clip_push_total_chunks = hear_clip_chunk_count(CLIP_BYTES);
+  clip_push_k = 0; clip_push_at_sample = sample; clip_push_at_seq = 0;
+  clip_push_chunk_index = 0;
+  clip_push_phase = CLIP_PUSH_INIT;
+  clip_push_phase_tries = 0;
+  clip_push_retry_at_ms = 0;
+  clip_push_hashed_chunk_index = UINT32_MAX;
+  clip_push_last_code = 0;       // no earlier session's answer may settle this clip
+  clip_push_resp_len = 0; clip_push_resp[0] = 0;
+  hear_sha256_init(&clip_push_whole_ctx);
+  clip_push_from_sd = true;
+  clip_push_busy = true;
+  clip_push_attempts++;
+  return true;
+}
+
+// clip_pump's turn when no detection is waiting: one request of the card clip in flight, or open
+// the next one.
+static void sdclip_pump() {
+  if (clip_push_busy) { if (clip_push_from_sd) clip_push_step(); return; }
+  sdclip_begin();
+}
+// ---------------------------------------------------------------- end SD clip upload
 
 // One chunk of work, called once per loop() pass. Either finishes a chunk of the clip in flight
 // or decides what to do with the oldest unresolved detection. Never blocks on audio that has not
@@ -4925,7 +5100,10 @@ static void clip_pump() {
     }
     return;
   }
-  if (clip_push_busy) { clip_push_step(); return; }
+  // A cardless node's ring upload holds the turn until it ends: its audio is only in the ring. A
+  // card clip's upload yields to any detection waiting to be cut, and resumes where it was.
+  if (clip_push_busy && !clip_push_from_sd) { clip_push_step(); return; }
+  if (clip_push_from_sd && !sd_ok) sdclip_end(0);   // the card went away under the upload
 
   // Oldest unresolved detection still in the ring. Anything older than that has been overwritten
   // and det_flush counts it in det_lost; there is nothing left to clip.
@@ -4933,7 +5111,7 @@ static void clip_pump() {
   if (det_n > det_cap && det_n - det_cap > first) first = det_n - det_cap;
   uint32_t k = first;
   while (k < det_n && dets[k % det_cap].clip_st != CLIP_PENDING) k++;
-  if (k >= det_n) return;
+  if (k >= det_n) { sdclip_pump(); return; }
   Det &d = dets[k % det_cap];
 
   // No card AND no ring: nothing this node can do with the window, same as always. No card WITH
@@ -5073,7 +5251,7 @@ static double measured_fs() {
 static String status_json(bool full) {
   char net_json[920];
   net_status_json(net_json, sizeof net_json);
-  char sd_json[560];
+  char sd_json[704];
   sd_status_json(sd_json, sizeof sd_json, scene_q_rows_now, scene_q_rows_max, scene_q_direct,
                  scene_q_drop);
   char push_sha8[9];
@@ -5237,7 +5415,11 @@ static String status_json(bool full) {
     // the one PSRAM allocation this path needs ever actually succeeded.
     "\"clip_push\":{\"busy\":%s,\"ok\":%lu,\"fail\":%lu,\"init_fail\":%lu,\"chunk_fail\":%lu,"
     "\"complete_fail\":%lu,\"ring_lost\":%lu,\"attempts\":%lu,\"retries\":%lu,\"last_code\":%d,"
-    "\"stage_alloc_failed\":%s},"
+    "\"stage_alloc_failed\":%s,"
+      // card clips uploaded (upload_source sd): settled by a 2xx (ok) or a 409 (gone), kept on
+      // the card for a later try, card copies deleted, deletes that failed, chunk reads that failed
+      "\"sd\":{\"ok\":%lu,\"gone\":%lu,\"kept\":%lu,\"deleted\":%lu,\"delete_fail\":%lu,"
+      "\"read_fail\":%lu,\"too_old\":%lu,\"next\":%d}},"
     // spool has no other way to be seen from the HTTP API: init_ok/fail_reason distinguish "never
     // got past sd/alloc/scan" from "enabled but backlogged", and last_code/failures/last_ok_s
     // distinguish a healthy quiet queue from a queue that has been failing every attempt.
@@ -5344,6 +5526,9 @@ static String status_json(bool full) {
     (unsigned long)clip_push_complete_fail, (unsigned long)clip_push_ring_lost,
     (unsigned long)clip_push_attempts, (unsigned long)clip_push_retries, clip_push_last_code,
     clip_push_alloc_failed ? "true" : "false",
+    (unsigned long)sdclip_ok, (unsigned long)sdclip_gone, (unsigned long)sdclip_kept,
+    (unsigned long)sdclip_deleted, (unsigned long)sdclip_delete_fail,
+    (unsigned long)sdclip_read_fail, (unsigned long)sdclip_too_old, sdclip_i,
     spool_init_ok ? "true" : "false", spool_init_fail_reason,
     spool_enabled ? "true" : "false", (unsigned long)spool_backlog_records,
     (unsigned long)spool_acked_seq, (unsigned long)spool_next_seq,
