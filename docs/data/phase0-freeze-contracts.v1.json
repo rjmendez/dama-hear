@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "b1792bd51b51bec3706be1713b353ff08a4a7b74aa121bc2501fa2b89262a8e6",
+  "baseline_hash": "c560c200deab531ab9cbde00bcf851a3a1077ca52a42e75e88ffe40683ca33b2",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "d6951ae1f123240f8ce1d31934af32e0bd3dc3746dde7eb97efed65f787a7c19",
+    "section_hash": "383c8e9e8b127b34740b26ec8898040548f75ea2a076858758c8cc8d7b37625a",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -323,8 +323,8 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "ee095caa80cbf655da0d30e1586340306d9c3b16c0d9ef77ca7ae9d9a3769d44",
-        "size_bytes": 437885
+        "sha256": "9b4ee52e3552c8c5f5fb915afd43c2042e8d366692507532910de0a9e0118e1f",
+        "size_bytes": 438265
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
