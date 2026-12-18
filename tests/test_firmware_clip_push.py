@@ -46,9 +46,9 @@ def clip_push():
           "int w_init_body(const char *device_id, const char *node, const char *boot,"
           "               uint32_t sample, const char *basename, uint32_t clip_bytes,"
           "               uint32_t chunk_bytes, const char *source, const char *upload_id,"
-          "               char *out, size_t cap){"
+          "               int64_t captured_utc_us, char *out, size_t cap){"
           " return hear_clip_init_body(device_id, node, boot, sample, basename, clip_bytes,"
-          "                           chunk_bytes, source, upload_id, out, cap);}\n"
+          "                           chunk_bytes, source, upload_id, captured_utc_us, out, cap);}\n"
           "int w_complete_body(uint32_t clip_bytes, const char *sha, char *out, size_t cap){"
           " return hear_clip_complete_body(clip_bytes, sha, out, cap);}\n"
           "int w_chunk_path(const char *upload_id, uint32_t idx, char *out, size_t cap){"
@@ -75,7 +75,7 @@ def clip_push():
     lib.w_complete_idem.restype = ctypes.c_int
     lib.w_init_body.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
                                 ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p,
-                                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+                                ctypes.c_char_p, ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t]
     lib.w_init_body.restype = ctypes.c_int
     lib.w_complete_body.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
     lib.w_complete_body.restype = ctypes.c_int
@@ -152,13 +152,29 @@ def test_init_body_is_admissible_to_the_python_validator(clip_push):
     out = ctypes.create_string_buffer(512)
     n = clip_push.w_init_body(node.encode(), node.encode(), boot.encode(), sample,
                               basename.encode(), CU.NOMINAL_CLIP_BYTES, CU.CHUNK_BYTES,
-                              b"psram_ring", upload_id.encode(), out, len(out))
+                              b"psram_ring", upload_id.encode(), 0, out, len(out))
     assert n > 0
     import json
     body = json.loads(out.value[:n].decode())
     assert CU.validate_init(body, credential_device_id=node) is None
     assert body["upload_source"] == "psram_ring"
     assert body["upload_id"] == upload_id
+    assert "captured_utc_us" not in body       # unknown capture time: the field is left out
+
+
+def test_init_body_carries_a_known_capture_time_the_validator_admits(clip_push):
+    """The twin of the 0 case above: a known capture time goes on the wire, exactly."""
+    node, boot, sample = "gold", "a1b2c3", 4242
+    upload_id = CU.upload_id(node, boot, sample)
+    basename = f"{node}-{boot}-{sample:010d}.wav"
+    out = ctypes.create_string_buffer(512)
+    n = clip_push.w_init_body(node.encode(), node.encode(), boot.encode(), sample,
+                              basename.encode(), CU.NOMINAL_CLIP_BYTES, CU.CHUNK_BYTES,
+                              b"sd", upload_id.encode(), 1797000000123456, out, len(out))
+    import json
+    body = json.loads(out.value[:n].decode())
+    assert body["captured_utc_us"] == 1797000000123456
+    assert CU.validate_init(body, credential_device_id=node) is None
 
 
 def test_complete_body_is_admissible_to_the_python_validator(clip_push):

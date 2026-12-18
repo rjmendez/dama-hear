@@ -168,6 +168,7 @@ REFUSAL_REASONS: Tuple[str, ...] = (
     "clip_key_mismatch",
     "device_identity_mismatch",
     "upload_source_unknown",
+    "captured_utc_invalid",
     "clip_bytes_incomplete",
     "clip_sha256_mismatch",
     "clip_not_riff",
@@ -288,6 +289,12 @@ def validate_init(body: Mapping[str, object], *,
         return "clip_key_mismatch"
     if declared != upload_id(str(body["node"]), str(body["boot"]), sample):
         return "clip_key_mismatch"
+    # Optional: the clip's anchored capture time, UTC microseconds. The receiver ages the stored
+    # clip from it (24 h from capture, not from arrival); absent means unknown, aged from arrival.
+    if "captured_utc_us" in body:
+        captured = body["captured_utc_us"]
+        if not isinstance(captured, int) or isinstance(captured, bool) or captured <= 0:
+            return "captured_utc_invalid"
     return None
 
 

@@ -349,6 +349,21 @@ def test_a_clip_without_voice_is_stored_by_the_receiver_then_deleted_from_the_ca
     assert adapter.promoter.counters["clip_promoted"] == 1
 
 
+def test_a_card_clip_is_sent_with_its_capture_time_and_stored_aged_from_it(tmp_path, fwlib):
+    """24 h from capture: the init carries the dets row's stamp and the receiver back-dates the
+    stored WAV to it, so a clip sent 5 min after capture does not gain those 5 min."""
+    adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
+    with box2_server(adapter) as addr:
+        node = Node(_copy_so(fwlib, tmp_path / "fw"), tmp_path / "card", addr)
+        node.put(_name(240479166), _noise_clip(), age_us=5 * MINUTE_US)
+        node.run()
+    init = json.loads(node.requests[0][2])
+    assert init["captured_utc_us"] == NOW_US - 5 * MINUTE_US == 1796999700000000
+    pool = tmp_path / "pool" / "clips" / "unanchored" / NODE / _name(240479166)
+    assert pool.stat().st_mtime == 1796999700.0
+    assert node.on_card() == []
+
+
 def test_a_clip_with_voice_is_purged_by_the_receiver_and_deleted_from_the_card(tmp_path, fwlib):
     adapter = _adapter(tmp_path, vad=PP.BandEnergyVAD())
     with box2_server(adapter) as addr:

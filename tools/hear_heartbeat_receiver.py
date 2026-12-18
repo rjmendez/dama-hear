@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import math
 from pathlib import Path
 import re
 import shutil
@@ -1966,8 +1967,15 @@ class BatchClipPromoter:
         anchored = bool(clock.get("valid") is True and observed is not None)
         ts_utc_s = observed.timestamp() if anchored and observed is not None else None
         utc_us = int(round(ts_utc_s * 1_000_000.0)) if ts_utc_s is not None else 0
+        # What the stored WAV is aged from: the upload's capture time, else the anchored
+        # observed_at, else nothing (aged from arrival).
+        captured = payload.get("captured_utc_s")
+        if not (isinstance(captured, (int, float)) and not isinstance(captured, bool)
+                and math.isfinite(captured) and captured > 0):
+            captured = ts_utc_s
         return {
             "clip": clip_name,
+            "captured_utc_s": captured,
             "parts": parts,
             "node": node,
             "body": self._audio_bytes(payload, clip_name),
@@ -2016,6 +2024,7 @@ class BatchClipPromoter:
             fh.write(clip["body"])
             fh.flush()
             os.fsync(fh.fileno())
+        clip_store.date_from_capture(tmp, clip.get("captured_utc_s"), time.time())
         os.replace(tmp, full)
         return os.path.relpath(full, self.pool_root)
 
@@ -2649,7 +2658,7 @@ class BatchIngestAdapter:
         if existing is not None:
             same = all(existing.get(key) == body.get(key) for key in (
                 "device_id", "node", "boot", "sample", "clip_basename",
-                "clip_bytes", "chunk_bytes", "upload_source", "upload_id",
+                "clip_bytes", "chunk_bytes", "upload_source", "upload_id", "captured_utc_us",
             ))
             if not same:
                 raise ProblemDetailError(status=409, code="idempotency_conflict",
@@ -2672,6 +2681,7 @@ class BatchIngestAdapter:
             "expected_chunks": expected_chunks,
             "upload_source": str(body["upload_source"]),
             "upload_id": upload_id,
+            "captured_utc_us": body.get("captured_utc_us"),
             "state": CU.STATE_OPEN,
             "chunks": {},
             "bytes_received": 0,
@@ -2873,6 +2883,10 @@ class BatchIngestAdapter:
                 "cursor": "clip-upload:%s" % str(meta["upload_id"]),
             },
         }
+        captured = meta.get("captured_utc_us")
+        if isinstance(captured, int) and not isinstance(captured, bool) and captured > 0:
+            # The node's anchored capture time: the stored clip is aged from it, not from arrival.
+            envelope["payload"]["captured_utc_s"] = captured / 1_000_000.0
         envelope["event_id"] = EV.derive_event_id(envelope)
         return envelope
 

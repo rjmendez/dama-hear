@@ -156,6 +156,13 @@ def test_a_well_formed_init_is_admissible_from_a_no_sd_node():
     assert CU.validate_init(_init_body(), credential_device_id="gold") is None
 
 
+def test_an_init_with_a_capture_time_is_admissible():
+    """The twin of the captured_utc_invalid rows: a positive integer is the one admitted shape."""
+    for captured in (1, 1797000000123456):
+        assert CU.validate_init(_init_body(captured_utc_us=captured),
+                                credential_device_id="gold") is None
+
+
 def test_an_sd_node_declares_its_own_source():
     body = _init_body(upload_source="sd")
     assert CU.validate_init(body, credential_device_id="gold") is None
@@ -172,6 +179,12 @@ def test_an_sd_node_declares_its_own_source():
     ({"sample": -1}, "clip_name_invalid"),
     ({"upload_id": "0" * 32}, "clip_key_mismatch"),
     ({"upload_id": "not-a-key"}, "clip_key_mismatch"),
+    ({"captured_utc_us": 0}, "captured_utc_invalid"),
+    ({"captured_utc_us": -1}, "captured_utc_invalid"),
+    ({"captured_utc_us": True}, "captured_utc_invalid"),
+    ({"captured_utc_us": 1797000000.5}, "captured_utc_invalid"),
+    ({"captured_utc_us": "1797000000000000"}, "captured_utc_invalid"),
+    ({"captured_utc_us": None}, "captured_utc_invalid"),
 ])
 def test_init_refusals_are_named(over, reason):
     assert CU.validate_init(_init_body(**over), credential_device_id="gold") == reason

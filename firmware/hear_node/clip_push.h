@@ -173,18 +173,25 @@ static inline int hear_clip_complete_idempotency_key(const char *device_id, cons
 // example so a byte capture of the wire is easy to compare against the doc by eye; the server
 // parses a JSON object and does not require a field order, so this is a readability choice, not
 // a protocol one.
+//
+// captured_utc_us is the clip's anchored capture time (its detection's UTC stamp), or 0 when the
+// node has none. It is sent only when known: the receiver ages a stored clip from it, so audio
+// lives 24 h from capture rather than 24 h from arrival (owner rule: 24 h at most).
 static inline int hear_clip_init_body(const char *device_id, const char *node, const char *boot,
                                       uint32_t sample, const char *clip_basename,
                                       uint32_t clip_bytes, uint32_t chunk_bytes,
                                       const char *upload_source, const char *upload_id,
-                                      char *out, size_t cap) {
+                                      int64_t captured_utc_us, char *out, size_t cap) {
+  char captured[40] = "";
+  if (captured_utc_us > 0)
+    snprintf(captured, sizeof captured, ",\"captured_utc_us\":%lld", (long long)captured_utc_us);
   int n = snprintf(out, cap,
       "{\"upload_schema_version\":%d,\"device_id\":\"%s\",\"node\":\"%s\",\"boot\":\"%s\","
       "\"sample\":%lu,\"clip_basename\":\"%s\",\"clip_bytes\":%lu,\"chunk_bytes\":%lu,"
-      "\"upload_source\":\"%s\",\"upload_id\":\"%s\"}",
+      "\"upload_source\":\"%s\",\"upload_id\":\"%s\"%s}",
       HEAR_CLIP_UPLOAD_SCHEMA_VERSION, device_id, node, boot, (unsigned long)sample,
       clip_basename, (unsigned long)clip_bytes, (unsigned long)chunk_bytes, upload_source,
-      upload_id);
+      upload_id, captured);
   return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 

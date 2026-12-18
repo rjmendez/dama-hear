@@ -53,9 +53,24 @@ request body.
   "clip_bytes": 480044,
   "chunk_bytes": 32768,
   "upload_source": "psram_ring",
-  "upload_id": "32 lowercase hex chars"
+  "upload_id": "32 lowercase hex chars",
+  "captured_utc_us": 1797000000123456
 }
 ```
+
+`captured_utc_us` is optional: the clip's anchored capture time (its detection's UTC stamp), in
+microseconds. The node sends it only when it has one. The receiver sets the stored WAV's mtime to
+it (clamped to the arrival time if it is later), and the 24 h audio expiry ages files by mtime,
+so a clip lives at most 24 h from capture rather than from arrival. Without the field the clip
+is aged from arrival. A value that is not a positive integer is refused as
+`captured_utc_invalid`. The same rule applies to clips stored from a batch with an anchored
+`observed_at` and to clips pulled by `hear_drain.py` with an anchored detection stamp.
+
+The drain corpus (`/pool/corpus/clips` on the hear-pool PVC) has no age expiry, by design: its
+clips have passed the speech check and are the labelled training data hear-annotate serves. The
+24 h maximum applies to review recordings of unlabelled detections, and the voice purge removes
+anything with voice. Dating drained clips from capture keeps their mtime truthful there; nothing
+sweeps them by age.
 
 `upload_id` is the existing `hear.clips.clip_key(node, boot, sample)`, not a hash of the audio
 bytes. `Idempotency-Key` for init is derived from `(device_id, upload_id)`, so retries converge

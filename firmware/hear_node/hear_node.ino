@@ -3047,6 +3047,9 @@ static bool     clip_push_busy = false;
 static uint8_t  clip_push_phase = CLIP_PUSH_INIT;
 static uint32_t clip_push_k = 0, clip_push_at_sample = 0, clip_push_at_seq = 0;
 static uint64_t clip_push_start_acq = 0;    // acquisition-domain first PCM sample, set at begin
+// The clip's anchored capture time (UTC us), sent in init so the receiver ages the stored clip
+// from capture, not arrival; 0 = unknown, and the field is left out.
+static int64_t  clip_push_captured_utc_us = 0;
 static uint32_t clip_push_chunk_index = 0, clip_push_total_chunks = 0;
 // A retried CHUNK attempt must not re-fold the same bytes into clip_push_whole_ctx a second time
 // -- that would corrupt the whole-clip digest checked at complete. UINT32_MAX (never a real chunk
@@ -3096,8 +3099,9 @@ static uint32_t sdclip_deleted = 0, sdclip_delete_fail = 0, sdclip_read_fail = 0
 #define CLIP_PUSH_RESP_MAX 512u
 static char     clip_push_resp[CLIP_PUSH_RESP_MAX];
 static size_t   clip_push_resp_len = 0;
-// Card clips are uploaded only while younger than this (clip_expiry.h ce_young): the receiver
-// ages a clip from its arrival, so a clip uploaded at 23 h would exist for about 47 h in all.
+// Card clips are uploaded only while younger than this (clip_expiry.h ce_young). The init carries
+// the clip's capture time and the receiver ages the stored copy from it; this bound still holds
+// a receiver without that (which ages from arrival) to about 25 h from capture.
 #define HEAR_SDCLIP_MAX_AGE_US (3600LL * 1000000LL)
 static uint32_t sdclip_too_old = 0;          // skipped: older than that, or its age unknown
 static bool sdclip_read(uint32_t off, uint32_t len);
@@ -4811,9 +4815,11 @@ static bool clip_push_stage_ready() {
   return true;
 }
 
-static bool clip_push_begin(uint32_t k, uint32_t sample, uint32_t seq, uint64_t start_acq) {
+static bool clip_push_begin(uint32_t k, uint32_t sample, uint32_t seq, uint64_t start_acq,
+                            int64_t captured_utc_us) {
   if (!clip_push_stage_ready()) return false;
   clip_push_from_sd = false;
+  clip_push_captured_utc_us = captured_utc_us;
   snprintf(clip_push_boot, sizeof clip_push_boot, "%06lx%s",
           (unsigned long)(seq & CLIP_SEQ_MASK), clip_rand);
   hear_clip_upload_id(node_id, clip_push_boot, sample, clip_push_upload_id);
@@ -4863,7 +4869,7 @@ static void clip_push_step() {
                                    clip_push_basename, CLIP_BYTES, HEAR_CLIP_CHUNK_BYTES,
                                    clip_push_from_sd ? HEAR_CLIP_UPLOAD_SOURCE_SD
                                                      : HEAR_CLIP_UPLOAD_SOURCE_RING,
-                                   clip_push_upload_id,
+                                   clip_push_upload_id, clip_push_captured_utc_us,
                                    body, sizeof body);
       if (bn < 0) { clip_push_init_fail++; clip_push_abort(st_out, CLIP_FAIL); return; }
       char idem_key[HEAR_CLIP_IDEMPOTENCY_KEY_MAX];
@@ -5030,8 +5036,8 @@ static bool sdclip_begin() {
   int64_t now = 0;
   bool time_ok = ce_time_now(&now);
   int tb = ce_this_boot(c.nm, clip_rand);
-  if (!ce_young(time_ok ? 1 : 0, now, tb, c.utc, tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0,
-                HEAR_SDCLIP_MAX_AGE_US)) {
+  int64_t smp_utc = tb ? ce_sample_utc(c.k.legacy, c.k.sample) : 0;
+  if (!ce_young(time_ok ? 1 : 0, now, tb, c.utc, smp_utc, HEAR_SDCLIP_MAX_AGE_US)) {
     sdclip_too_old++;           // too old to send, or its age not yet known: the card keeps it
     sdclip_i++;
     return false;
@@ -5043,6 +5049,7 @@ static bool sdclip_begin() {
   hear_clip_upload_id(node_id, clip_push_boot, sample, clip_push_upload_id);
   clip_push_total_chunks = hear_clip_chunk_count(CLIP_BYTES);
   clip_push_k = 0; clip_push_at_sample = sample; clip_push_at_seq = 0;
+  clip_push_captured_utc_us = ce_capture_utc(now, tb, c.utc, smp_utc);   // nonzero: ce_young
   clip_push_chunk_index = 0;
   clip_push_phase = CLIP_PUSH_INIT;
   clip_push_phase_tries = 0;
@@ -5154,7 +5161,8 @@ static void clip_pump() {
   if (!sd_ok) {
     // No card: stream the same window out over HTTPS instead of writing it to one. The only new
     // way to fail here is the one-time PSRAM allocation of clip_push_stage.
-    if (!clip_push_begin(k, d.sample, clip_seq, start)) { d.clip_st = CLIP_FAIL; clip_fail++; return; }
+    if (!clip_push_begin(k, d.sample, clip_seq, start,
+                         d.utc_us >= CE_UTC_FLOOR_US ? d.utc_us : 0)) { d.clip_st = CLIP_FAIL; clip_fail++; return; }
     return;
   }
 
