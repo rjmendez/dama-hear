@@ -87,9 +87,17 @@ def upsample_to_48k(x: np.ndarray) -> np.ndarray:
     return np.interp(t48, t16, x).astype(np.float32)
 
 
+#: The synthetic scorer's own design point. ⚠️NOT THE POLICY: purge and the receivers judge clips
+#: at V.DEFAULT_THRESHOLD (0.10, the BMA360 voice rule), and only with the real weights -- this
+#: scorer never decides a clip any more (`purge.load_vad("auto")` refuses rather than fall back).
+#: These tests are about the scorer's mechanics (segmentation, timestamps, state), which were
+#: calibrated at 0.50; at 0.10 its cicada and pink noise read as voice.
+SCORER_THRESHOLD = 0.50
+
+
 @pytest.fixture()
 def vad() -> V.SileroVAD:
-    return V.SileroVAD()
+    return V.SileroVAD(threshold=SCORER_THRESHOLD)
 
 
 # -- the fallback is announced, never silently substituted -------------------------------------
@@ -590,15 +598,18 @@ def test_a_graph_with_neither_signature_is_refused_rather_than_guessed(tmp_path)
         V.SileroVAD(str(path))
 
 
-def test_load_vad_refuses_to_hand_the_fallback_to_the_purge_pipeline(tmp_path):
+def test_load_vad_refuses_to_hand_the_fallback_to_the_purge_pipeline(tmp_path, monkeypatch):
     with pytest.raises(V.ModelUnavailable):
         V.load_vad(model_path=str(tmp_path / "absent.onnx"))
-    # purge.load_vad("auto") must see that refusal as "not installed here" and use its own
-    # engine, so a receipt never carries Silero's name for a score Silero did not produce.
+    # purge.load_vad("auto") must see that refusal and refuse in turn: no band-energy stand-in.
     from hear.privacy import purge
 
-    detector = purge.load_vad("auto", 0.5, 250.0)
-    assert isinstance(detector, purge.BandEnergyVAD)
+    monkeypatch.setenv(V.MODEL_ENV, str(tmp_path / "absent.onnx"))
+    with pytest.raises(purge.PurgeError, match=r"the auto engine needs Silero and it is not "
+                                               r"installed here .*refusing rather than falling "
+                                               r"back to band_energy"):
+        purge.load_vad("auto", 0.10, 0.0)
+
 
 
 def test_load_vad_runs_the_canary_and_returns_a_purge_detector(tmp_path, monkeypatch):
@@ -754,7 +765,7 @@ def _probs(name):
     return np.asarray(GOLDEN["fixtures"][name]["probs"], dtype=float)
 
 
-def _fraction_over(probs, threshold=V.DEFAULT_THRESHOLD):
+def _fraction_over(probs, threshold=SCORER_THRESHOLD):
     return float(np.mean(probs >= threshold)) if len(probs) else 0.0
 
 
@@ -862,10 +873,10 @@ def test_the_fallback_engine_reaches_the_same_verdict_as_the_recorded_model(name
     Probabilities are its own -- pink noise is its closest call at 0.42 against Silero's 0.028 --
     so only the verdict is compared. A node running the fallback destroys the same clips.
     """
-    engine = V.SileroVAD()
+    engine = V.SileroVAD(threshold=SCORER_THRESHOLD)
     assert not engine.uses_real_model
     verdict = engine.is_speech(np.asarray(SIG.by_name(name), dtype=np.float32))
-    recorded = bool(_probs(name).max() >= V.DEFAULT_THRESHOLD)
+    recorded = bool(_probs(name).max() >= SCORER_THRESHOLD)
     assert verdict is holds_speech, "%s: fallback says speech=%s" % (name, verdict)
     assert verdict is recorded, \
         "%s: fallback says %s, the recorded model says %s" % (name, verdict, recorded)
@@ -924,3 +935,17 @@ def test_the_real_model_finds_the_voice_and_refuses_the_ambient_battery(real_vad
 def test_a_48k_clip_of_the_same_voice_is_still_speech_through_the_real_model(real_vad):
     assert real_vad.is_speech(np.asarray(SIG.speech_like_48k(), dtype=np.float32),
                               sample_rate=V.ACQ_RATE_HZ)
+
+
+@pytest.mark.parametrize("name,_x,holds_speech", SHARED, ids=[f[0] for f in SHARED])
+def test_the_recorded_model_separates_voice_at_the_policy_threshold(name, _x, holds_speech):
+    """At 0.10 (the BMA360 voice rule) the REAL v5 graph still calls exactly the voice fixture
+    speech: the loudest recorded ambient peak is 0.041."""
+    assert bool(_probs(name).max() >= V.DEFAULT_THRESHOLD) is holds_speech
+
+
+def test_the_scorer_and_the_purge_share_the_bma_voice_threshold():
+    from hear.privacy import purge
+
+    assert (V.DEFAULT_THRESHOLD, purge.DEFAULT_THRESHOLD) == (0.10, 0.10)
+    assert (V.DEFAULT_MIN_SPEECH_MS, purge.DEFAULT_MIN_SPEECH_MS) == (0.0, 0.0)

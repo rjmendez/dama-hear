@@ -1,5 +1,5 @@
 {
-  "baseline_hash": "54ed3aff3a69d809471c773eda626d5772276c7e45c5c8b93c7ece13ffee1dea",
+  "baseline_hash": "d8e9e5222e0ffaf4578ca7fd2b260571636adc5b7761717637b2096946dfe9d0",
   "baseline_version": 1,
   "compatibility": {
     "forward_path": [
@@ -289,7 +289,7 @@
     ],
     "default_board_class": "xiao-s3-pps",
     "fqbn": "esp32:esp32:XIAO_ESP32S3:PSRAM=opi",
-    "section_hash": "ee784f7ee117dbbbde26dd95700c38b8adde3f0c8243e8f17875d6c24d4d1bee",
+    "section_hash": "414508c177dbf9b6c530a165a133e6687926e3672ef2a4f617c6a51def044838",
     "source_files": [
       {
         "path": ".github/workflows/firmware.yml",
@@ -308,8 +308,8 @@
       },
       {
         "path": "firmware/hear_node/README.md",
-        "sha256": "b99e2d420eaff930804ecd26d68af90aded0f95a64515892b00d5bdb3fd6a9c5",
-        "size_bytes": 63610
+        "sha256": "d1f1ef61b59afa66d26573d3a6f9f211064ee332ae6ec164a4594c3959872bea",
+        "size_bytes": 62887
       },
       {
         "path": "firmware/hear_node/board_profiles.py",
@@ -323,13 +323,13 @@
       },
       {
         "path": "firmware/hear_node/hear_node.ino",
-        "sha256": "4b0d4289bab14e3a3729039f803ce17aaafbd6fa12c973d8c091ecffa2f6fcbd",
-        "size_bytes": 428312
+        "sha256": "4c21cec56f6b1738ecc7342bb415bb9a8ad4907a7ebfba8f6c666b115fff94af",
+        "size_bytes": 425524
       },
       {
         "path": "firmware/hear_node/hear_push_payload.h",
-        "sha256": "4075ce8ac66e1d25d894af1e81ce54639d61f650415272c6e10ddbb6808ea722",
-        "size_bytes": 12352
+        "sha256": "ad2692948ee3660d82a1ba87e1b9fdee79aadf2e1854806a90f02704ecd61b45",
+        "size_bytes": 10954
       },
       {
         "path": "firmware/hear_node/mel_impulse.h",
@@ -490,12 +490,12 @@
       },
       {
         "path": "deploy/k8s/hear-heartbeat.yaml",
-        "sha256": "d75cc5a382e6768a20c598c1f71f539774a40603e5e45efaf404f8137a4814ba",
+        "sha256": "976ada891cf27dfe66224c3be95e62d67e8f4dc6cd8bb5f4c158441ff6ebfe90",
         "size_bytes": 7399
       },
       {
         "path": "deploy/k8s/hear-mqtt-bridge.yaml",
-        "sha256": "ea379e914b58f2d9d6254d3263e58a992d2b43bcccb71b6e7b1964164c652e55",
+        "sha256": "be0e55b1c9943d2f0d7dfcf3116003a7a0fd187a65233bc83fdd44ec130a6ae7",
         "size_bytes": 6546
       },
       {
@@ -2681,7 +2681,7 @@
         "storage_request": "20Gi"
       }
     ],
-    "section_hash": "4c1e54498e3762dc47589651fafb5ac3186f6b518d8ca0ec82267c47a360993e"
+    "section_hash": "a633940aef19a735941b2bbfb497ede7b2108ca675974d34a183246f76902ef7"
   },
   "mqtt_topics": {
     "section_hash": "800a4d7031d24e55b408d0c7b03a916924c6449dde75ae027126feac63494be8",
